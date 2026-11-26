@@ -40,8 +40,8 @@ if ENV_LEVERAGE == 10:
 
 POSITION_PERCENT = float(os.getenv("POSITION_PERCENT", "0.5"))
 COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "0"))
-SL_PERCENT = float(os.getenv("SL_PERCENT", "0.10"))
-TP_PERCENT = float(os.getenv("TP_PERCENT", "0.10"))
+SL_PERCENT = float(os.getenv("SL_PERCENT", "0.01"))
+TP_PERCENT = float(os.getenv("TP_PERCENT", "0.01"))
 FEE_RATE = float(os.getenv("FEE_RATE", "0.0004"))
 CONFLICT_MODE = os.getenv("CONFLICT_MODE", "BEAR_BIAS")
 
@@ -225,7 +225,7 @@ class OilBot:
             print(f"[WARN] WebSocket start failed: {e}", flush=True)
             self._ws_manager = None
 
-    # ---------- REAL BALANCE FETCH (AT TRADE TIME) ----------
+    # ---------- REAL BALANCE FETCH ----------
     def fetch_real_balance(self):
         for attempt in range(3):
             try:
@@ -237,7 +237,7 @@ class OilBot:
                     print(f"[WARN] Balance returned ${balance:.2f} — retrying...", flush=True)
             except BinanceAPIException as e:
                 if e.code == -1003:
-                    print("[BAN] Balance fetch banned — trade aborted (order would be banned too).", flush=True)
+                    print("[BAN] Balance fetch banned — trade aborted.", flush=True)
                     return None
                 print(f"[WARN] Balance fetch attempt {attempt+1}: {e}", flush=True)
             except Exception as e:
@@ -246,7 +246,7 @@ class OilBot:
                 time.sleep(2)
         return None
 
-    # ---------- REST INIT (NO BALANCE FETCH) ----------
+    # ---------- REST INIT ----------
     def init_binance_rest(self):
         try:
             self.client = BinanceClient(BINANCE_API_KEY, BINANCE_SECRET)
@@ -457,7 +457,6 @@ class OilBot:
             text = tweet.get('text', '')
             print(f"\n[TWITTER] NEW TWEET: {text[:120]}...", flush=True)
 
-            # ========== GROQ BRAIN (primary) ==========
             result = classify_headline(text)
 
             if result is not None:
@@ -470,19 +469,17 @@ class OilBot:
                     return
 
                 signal = Signal.BULL if sig_str == 'BULL' else Signal.BEAR
-                tp_multiplier = float(strength)   # 1, 2, or 3
-                print(f"[GROQ] {sig_str} | strength={strength} | conf={conf:.2f} | TP×{tp_multiplier:.0f} | SL unchanged", flush=True)
-                self.execute_trade(signal, tp_multiplier=tp_multiplier)
+                print(f"[GROQ] {sig_str} | strength={strength} | conf={conf:.2f} | TP 1% | SL 1%", flush=True)
+                self.execute_trade(signal)
                 return
 
-            # ========== KEYWORD FALLBACK (unchanged) ==========
-            print("[GROQ] unavailable — falling back to keyword engine (TP×1).", flush=True)
+            print("[GROQ] unavailable — falling back to keyword engine.", flush=True)
             signal = get_sentiment(text, conflict_mode=CONFLICT_MODE)
             print(f"[SENTIMENT] {signal.value} (fallback)", flush=True)
             if signal == Signal.NEUTRAL:
                 print("[SKIP] Neutral — no trade.", flush=True)
                 return
-            self.execute_trade(signal, tp_multiplier=1.0)
+            self.execute_trade(signal)
 
         if self.twitter_monitor.start(on_new_tweet):
             print(f"[TWITTER] Monitoring @{self.twitter_target} every {self.twitter_interval}s", flush=True)
@@ -490,7 +487,7 @@ class OilBot:
             print("[TWITTER] Failed to start.", flush=True)
 
     # ---------- TRADE ----------
-    def execute_trade(self, signal, tp_multiplier=1.0):
+    def execute_trade(self, signal):
         now = time.time()
         if now - self.last_trade_time < COOLDOWN_SECONDS:
             print("[COOLDOWN]", flush=True)
@@ -503,7 +500,7 @@ class OilBot:
 
         balance = self.fetch_real_balance()
         if balance is None:
-            print("[SKIP] Real balance unavailable — trade aborted to avoid fake sizing.", flush=True)
+            print("[SKIP] Real balance unavailable — trade aborted.", flush=True)
             return
         self.account.set_real_balance(balance)
 
@@ -551,19 +548,16 @@ class OilBot:
             print("[ERROR] After reduction below minimum. Cannot trade.", flush=True)
             return
 
-        # SL stays SL_PERCENT. TP scales by tp_multiplier (1, 2, or 3).
-        effective_tp = TP_PERCENT * tp_multiplier
-
-        print(f"[TRADE] {signal.value} | Price ${price:.2f} | Equity ${equity:.2f} | Margin ${position_value/LEVERAGE:.2f} | Position ${position_value:.2f} | Size {quantity:.8f} | SL {SL_PERCENT*100:.1f}% | TP {effective_tp*100:.1f}%", flush=True)
+        print(f"[TRADE] {signal.value} | Price ${price:.2f} | Equity ${equity:.2f} | Margin ${position_value/LEVERAGE:.2f} | Position ${position_value:.2f} | Size {quantity:.8f} | SL {SL_PERCENT*100:.1f}% | TP {TP_PERCENT*100:.1f}%", flush=True)
 
         if signal == Signal.BULL:
             side, sl_side = SIDE_BUY, SIDE_SELL
             sl_price = price * (1 - SL_PERCENT)
-            tp_price = price * (1 + effective_tp)
+            tp_price = price * (1 + TP_PERCENT)
         else:
             side, sl_side = SIDE_SELL, SIDE_BUY
             sl_price = price * (1 + SL_PERCENT)
-            tp_price = price * (1 - effective_tp)
+            tp_price = price * (1 - TP_PERCENT)
 
         market_ok = self.place_market_order(side, quantity)
         if market_ok:
@@ -666,16 +660,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                 else:
                     signal = Signal.BULL if sig_str == 'BULL' else Signal.BEAR
                     print(f"\n[MANUAL TEST] {news}", flush=True)
-                    print(f"[GROQ] {sig_str} strength={strength} conf={conf:.2f} → TP×{strength}", flush=True)
+                    print(f"[GROQ] {sig_str} strength={strength} conf={conf:.2f} → TP 1% | SL 1%", flush=True)
                     if bot:
-                        bot.execute_trade(signal, tp_multiplier=float(strength))
+                        bot.execute_trade(signal)
                 body = {"source": "groq", "signal": sig_str, "strength": strength, "confidence": conf}
             else:
                 signal = get_sentiment(news, conflict_mode=CONFLICT_MODE)
                 print(f"\n[MANUAL TEST] {news}", flush=True)
                 print(f"[SENTIMENT] {signal.value} (fallback)", flush=True)
                 if signal != Signal.NEUTRAL and bot:
-                    bot.execute_trade(signal, tp_multiplier=1.0)
+                    bot.execute_trade(signal)
                 body = {"source": "keyword", "signal": signal.value, "strength": 1}
 
             self.send_response(200)
