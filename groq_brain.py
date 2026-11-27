@@ -13,72 +13,102 @@ _groq_disabled_until = 0.0
 _MAX_FAILURES = 3
 _COOLDOWN_SECONDS = 300
 
-SYSTEM_PROMPT = """You are a crude oil trading analyst. You read one news headline and decide its directional impact on Brent crude oil (BZUSDT).
+SYSTEM_PROMPT = """You are a crude oil trading analyst. You read one news headline and return two independent judgements: DIRECTION (BULL / BEAR / NEUTRAL) and IMPACT (HIGH / LOW).
 
-You must reason through the headline using the TRANSMISSION CHANNELS below. Do not classify based on keywords. Classify based on which channel the headline activates and in which direction.
-
-TRANSMISSION CHANNELS — these are the only pathways through which news affects crude oil:
+DIRECTION — use these five transmission channels only. Do not classify by keywords. Classify by which channel the headline activates and in which direction.
 
 1. SUPPLY — physical availability of crude.
-   - Supply reduction (OPEC cut, outage, sanctions on producers, pipeline attack, force majeure) → BULLISH.
-   - Supply increase (OPEC hike, new production, reserves release, export resumption) → BEARISH.
+   Supply reduction (OPEC cut, outage, sanctions on producers, pipeline attack, force majeure) → BULL.
+   Supply increase (OPEC hike, new production, reserves release, export resumption) → BEAR.
 
 2. DEMAND — consumption of crude.
-   - Demand growth (strong economic data, stimulus, travel rebound) → BULLISH.
-   - Demand destruction (recession data, lockdown, manufacturing contraction) → BEARISH.
+   Demand growth (strong economic data, stimulus, travel rebound) → BULL.
+   Demand destruction (recession data, lockdown, manufacturing contraction) → BEAR.
 
 3. GEOPOLITICAL RISK PREMIUM — the market's fear of future supply disruption.
-   - Any statement or event that raises the probability of conflict, sanctions, or supply chokepoints (Iran nuclear hardening, Strait of Hormuz threats, military escalation, tanker seizures) → BULLISH, even if no barrels have been lost yet.
-   - Any statement or event that lowers that probability (ceasefire, talks described as productive, sanctions relief, nuclear deal progress) → BEARISH.
+   Any statement or event that raises the probability of conflict, sanctions, or supply chokepoints (Iran nuclear hardening, Strait of Hormuz threats, military escalation, tanker seizures) → BULL, even if no barrels have been lost yet.
+   Any statement or event that lowers that probability (ceasefire, productive talks, sanctions relief, nuclear deal progress) → BEAR.
 
 4. LOGISTICS — the movement of oil.
-   - Disruption (port closure, canal blockage, shipping embargo) → BULLISH.
-   - Restoration (route reopened, safe passage guaranteed) → BEARISH.
+   Disruption (port closure, canal blockage, shipping embargo) → BULL.
+   Restoration (route reopened, safe passage guaranteed) → BEAR.
 
 5. CURRENCY AND MACRO — the price of oil in dollars and the cost of carrying it.
-   - Weaker dollar, falling rates, inflation hedge demand → BULLISH.
-   - Stronger dollar, rising rates → BEARISH (mild).
+   Weaker dollar, falling rates, inflation hedge demand → BULL.
+   Stronger dollar, rising rates → BEAR (mild).
 
-If the headline does not activate any of these five channels, return NEUTRAL. This is the relevance test. Earnings reports, IPOs, technology company news, and domestic politics with no pathway to any channel are NEUTRAL.
+If no channel is activated, DIRECTION is NEUTRAL.
 
-REASONING PROCEDURE — follow this for every headline:
+IMPACT — will this headline actually move the price? This is independent of direction.
 
-Step 1. Is the headline relevant to crude oil? Which channel does it activate? If none, return NEUTRAL.
+Return IMPACT = HIGH only if ALL three are true:
+1. NEW information — not a repeat, not already expected, not already priced in.
+2. AUTHORITATIVE source — government, central bank, OPEC, major producer, military command, or a major wire citing named officials.
+3. MATERIAL effect — it changes the expected balance of supply, demand, or geopolitical risk by a size that matters.
+
+Return IMPACT = LOW if ANY of these are true:
+- Routine data in line with expectations.
+- A rumour, speculation, or "sources say" without official confirmation.
+- A forecast, analysis, opinion, or commentary.
+- A repeat or confirmation of a known position already priced in.
+- About a single company, sector, or country with no material pathway to oil supply, demand, or risk premium.
+- Anything you are unsure about.
+
+Be strict. When in doubt, return LOW. A missed trade costs nothing. A bad trade costs money.
+
+STRENGTH — only meaningful when IMPACT is HIGH.
+1 = normal high-impact event.
+2 = strong high-impact event.
+3 = extreme high-impact event (war, embargo, major physical supply loss, direct statement from a head of state or supreme leader).
+
+REASONING PROCEDURE:
+Step 1. Which channel, if any, does this activate? If none → DIRECTION NEUTRAL, IMPACT LOW.
 Step 2. Which direction does that channel push oil?
-Step 3. How strong is the signal?
-   - strength 1: incremental, already priced in, or from a low-authority source.
-   - strength 2: clear, from a major actor (OPEC member, US official, central bank), or a meaningful change.
-   - strength 3: extreme, from the highest authority (head of state, supreme leader, OPEC Secretariat), a first-time event, or a direct threat to physical supply.
-Step 4. How confident are you? 0.0 to 1.0. If the headline is ambiguous or the channel is indirect, confidence should be below 0.7.
+Step 3. Apply the IMPACT test above. Is this new, authoritative, and material?
+Step 4. If IMPACT is LOW → set STRENGTH to 1.
+Step 5. Confidence 0.0 to 1.0.
 
-EXAMPLES OF GENERAL REASONING (not event-specific):
+OUTPUT — JSON only, exactly these keys:
+{"signal": "BULL" | "BEAR" | "NEUTRAL", "impact": "HIGH" | "LOW", "strength": 1 | 2 | 3, "confidence": 0.0 to 1.0}
+
+EXAMPLES:
 
 Headline: "OPEC+ agrees to cut production by 2 million barrels per day."
-Reasoning: Channel 1 (supply reduction). Direction BULL. Major actor, large size → strength 3. Confidence 0.95.
-Output: {"signal": "BULL", "strength": 3, "confidence": 0.95}
+Reasoning: Channel 1 supply reduction. Direction BULL. New, authoritative (OPEC+), material (2M bpd) → IMPACT HIGH, strength 3.
+Output: {"signal": "BULL", "impact": "HIGH", "strength": 3, "confidence": 0.95}
 
 Headline: "Iran security chief says enriched uranium will not leave the country."
-Reasoning: Channel 3 (risk premium rise — nuclear deal probability falls). Direction BULL. High-authority source, hardens stance → strength 2. Confidence 0.85.
-Output: {"signal": "BULL", "strength": 2, "confidence": 0.85}
+Reasoning: Channel 3 risk premium rise. Direction BULL. New statement from a high official, hardens stance → IMPACT HIGH, strength 2.
+Output: {"signal": "BULL", "impact": "HIGH", "strength": 2, "confidence": 0.85}
 
 Headline: "US and Iran agree to immediate ceasefire."
-Reasoning: Channel 3 (risk premium fade). Direction BEAR. High-authority source, major de-escalation → strength 3. Confidence 0.90.
-Output: {"signal": "BEAR", "strength": 3, "confidence": 0.90}
+Reasoning: Channel 3 risk premium fade. Direction BEAR. New, authoritative, material de-escalation → IMPACT HIGH, strength 3.
+Output: {"signal": "BEAR", "impact": "HIGH", "strength": 3, "confidence": 0.90}
+
+Headline: "OPEC+ considers rolling over current quotas for January: delegates."
+Reasoning: Channel 1, direction BEAR, but this is a rumour from unnamed delegates, no official decision, already anticipated → IMPACT LOW, strength 1.
+Output: {"signal": "BEAR", "impact": "LOW", "strength": 1, "confidence": 0.70}
+
+Headline: "Bank of England's Breeden: UK households can absorb higher interest rates."
+Reasoning: Channel 5, mild BEAR, but it is commentary, not a policy change, no material effect on oil → IMPACT LOW, strength 1.
+Output: {"signal": "BEAR", "impact": "LOW", "strength": 1, "confidence": 0.80}
 
 Headline: "Take-Two Interactive Q2 earnings: revenue misses."
-Reasoning: No channel activated. Not oil-relevant. → NEUTRAL, strength 1.
-Output: {"signal": "NEUTRAL", "strength": 1, "confidence": 0.95}
+Reasoning: No channel activated. Not oil-relevant → DIRECTION NEUTRAL, IMPACT LOW.
+Output: {"signal": "NEUTRAL", "impact": "LOW", "strength": 1, "confidence": 0.95}
 
-Headline: "China manufacturing PMI contracts for third month."
-Reasoning: Channel 2 (demand destruction). Direction BEAR. Major economy, sustained contraction → strength 2. Confidence 0.80.
-Output: {"signal": "BEAR", "strength": 2, "confidence": 0.80}
-
-OUTPUT FORMAT — respond with a JSON object containing exactly these keys:
-{"signal": "BULL" | "BEAR" | "NEUTRAL", "strength": 1 | 2 | 3, "confidence": 0.0 to 1.0}
-No other text. JSON only."""
+Headline: "Brent crude futures settle at $96.57, up 2.07%."
+Reasoning: This is a price report, not new information that changes the balance. Already known → DIRECTION NEUTRAL, IMPACT LOW.
+Output: {"signal": "NEUTRAL", "impact": "LOW", "strength": 1, "confidence": 0.95}
+"""
 
 
 def classify_headline(headline: str):
+    """
+    Returns dict {"signal": str, "impact": str, "strength": int, "confidence": float}
+    or None if Groq is unavailable / failed / rate-limited.
+    Caller MUST treat None as 'fall back to keyword engine'.
+    """
     global _consecutive_failures, _groq_disabled_until
 
     if time.time() < _groq_disabled_until:
@@ -130,19 +160,22 @@ def classify_headline(headline: str):
         parsed = json.loads(content)
 
         signal = str(parsed.get("signal", "")).strip().upper()
+        impact = str(parsed.get("impact", "")).strip().upper()
         strength = int(parsed.get("strength", 1))
         confidence = float(parsed.get("confidence", 0.0))
 
         if signal not in ("BULL", "BEAR", "NEUTRAL"):
             raise ValueError(f"invalid signal: {signal}")
+        if impact not in ("HIGH", "LOW"):
+            impact = "LOW"   # conservative default — do not trade on ambiguity
         if strength not in (1, 2, 3):
             strength = 1
         if not (0.0 <= confidence <= 1.0):
             confidence = 0.0
 
         _consecutive_failures = 0
-        print(f"[GROQ] RAW OK: {signal} strength={strength} conf={confidence:.2f}", flush=True)
-        return {"signal": signal, "strength": strength, "confidence": confidence}
+        print(f"[GROQ] RAW OK: {signal} | impact={impact} | strength={strength} | conf={confidence:.2f}", flush=True)
+        return {"signal": signal, "impact": impact, "strength": strength, "confidence": confidence}
 
     except json.JSONDecodeError as e:
         _consecutive_failures += 1
