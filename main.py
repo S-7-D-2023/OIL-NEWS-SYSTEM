@@ -425,7 +425,12 @@ class OilBot:
                     return None
         return None
 
+    # ---------- POSITION SYNC (RETURNS SUCCESS/FAILURE) ----------
     def sync_position_from_exchange(self):
+        """
+        Returns True if the exchange position was read successfully.
+        Returns False on any error — the caller must NOT touch orders or trade.
+        """
         try:
             positions = self.client.futures_position_information(symbol=self.active_symbol)
             for pos in positions:
@@ -435,12 +440,36 @@ class OilBot:
                         self.account.position = amt
                         self.account.entry_price = float(pos['entryPrice'])
                         self.account.margin_used = float(pos.get('isolatedMargin', 0))
-                        return
+                        return True
             self.account.position = 0.0
             self.account.entry_price = None
             self.account.margin_used = 0.0
+            return True
         except Exception as e:
-            print(f"[WARN] Position sync skipped: {e}", flush=True)
+            print(f"[WARN] Position sync FAILED — refusing to cancel orders or trade: {e}", flush=True)
+            return False
+
+    # ---------- CANCEL ALL ALGO ORDERS (ONLY WHEN POSITION == 0 IS CONFIRMED) ----------
+    def cancel_all_algo_orders(self):
+        """
+        Cancel every open algo (conditional) order on this symbol.
+        MUST only be called after sync_position_from_exchange() returned True
+        AND self.account.position == 0.
+        """
+        try:
+            timestamp = int(time.time() * 1000)
+            qs = f"symbol={self.active_symbol}&timestamp={timestamp}"
+            sig = hmac.new(BINANCE_SECRET.encode(), qs.encode(), hashlib.sha256).hexdigest()
+            url = f"https://fapi.binance.com/fapi/v1/algoOpenOrders?{qs}&signature={sig}"
+            r = requests.delete(url, headers={"X-MBX-APIKEY": BINANCE_API_KEY}, timeout=10)
+            if r.status_code == 200:
+                print(f"[CLEANUP] Leftover algo orders cancelled: {r.text.strip()}", flush=True)
+                return True
+            print(f"[CLEANUP] Cancel-all failed: HTTP {r.status_code} {r.text[:200]}", flush=True)
+            return False
+        except Exception as e:
+            print(f"[CLEANUP] Cancel-all error: {e}", flush=True)
+            return False
 
     # ---------- TWITTER ----------
     def init_twitter_monitor(self):
@@ -461,19 +490,24 @@ class OilBot:
 
             if result is not None:
                 sig_str = result['signal']
+                impact = result['impact']
                 strength = result['strength']
                 conf = result['confidence']
 
                 if sig_str == 'NEUTRAL':
-                    print(f"[GROQ] NEUTRAL (conf={conf:.2f}) — no trade.", flush=True)
+                    print(f"[GROQ] NEUTRAL | impact={impact} | conf={conf:.2f} — no trade.", flush=True)
+                    return
+
+                if impact != 'HIGH':
+                    print(f"[SKIP] {sig_str} but impact=LOW (conf={conf:.2f}) — not powerful enough to trade.", flush=True)
                     return
 
                 signal = Signal.BULL if sig_str == 'BULL' else Signal.BEAR
-                print(f"[GROQ] {sig_str} | strength={strength} | conf={conf:.2f} | TP 1% | SL 1%", flush=True)
+                print(f"[GROQ] {sig_str} | impact=HIGH | strength={strength} | conf={conf:.2f} | TP 1% | SL 1%", flush=True)
                 self.execute_trade(signal)
                 return
 
-            print("[GROQ] unavailable — falling back to keyword engine.", flush=True)
+            print("[GROQ] unavailable — falling back to keyword engine (impact gate skipped).", flush=True)
             signal = get_sentiment(text, conflict_mode=CONFLICT_MODE)
             print(f"[SENTIMENT] {signal.value} (fallback)", flush=True)
             if signal == Signal.NEUTRAL:
@@ -493,11 +527,22 @@ class OilBot:
             print("[COOLDOWN]", flush=True)
             return
 
-        self.sync_position_from_exchange()
-        if self.account.position != 0:
-            print(f"[SKIP] Position already open. Ignoring {signal.value}.", flush=True)
+        # ---------- SAFETY GATE 1: POSITION SYNC ----------
+        # If we cannot read the position, we cancel nothing and trade nothing.
+        if not self.sync_position_from_exchange():
+            print("[SKIP] Position could not be verified — no cancel, no trade.", flush=True)
             return
 
+        # ---------- SAFETY GATE 2: OPEN POSITION ----------
+        # If any position is open, do NOT touch its SL/TP and do NOT trade.
+        if self.account.position != 0:
+            print(f"[SKIP] Position already open ({self.account.position}). Ignoring {signal.value}.", flush=True)
+            return
+
+        # ---------- POSITION == 0 CONFIRMED. NOW AND ONLY NOW: CLEANUP ----------
+        self.cancel_all_algo_orders()
+
+        # ---------- BALANCE ----------
         balance = self.fetch_real_balance()
         if balance is None:
             print("[SKIP] Real balance unavailable — trade aborted.", flush=True)
@@ -652,25 +697,29 @@ class RequestHandler(BaseHTTPRequestHandler):
             result = classify_headline(news)
             if result is not None:
                 sig_str = result['signal']
+                impact = result['impact']
                 strength = result['strength']
                 conf = result['confidence']
                 if sig_str == 'NEUTRAL':
                     print(f"\n[MANUAL TEST] {news}", flush=True)
-                    print(f"[GROQ] NEUTRAL (conf={conf:.2f}) — no trade.", flush=True)
+                    print(f"[GROQ] NEUTRAL | impact={impact} | conf={conf:.2f} — no trade.", flush=True)
+                elif impact != 'HIGH':
+                    print(f"\n[MANUAL TEST] {news}", flush=True)
+                    print(f"[SKIP] {sig_str} but impact=LOW (conf={conf:.2f}) — not powerful enough.", flush=True)
                 else:
                     signal = Signal.BULL if sig_str == 'BULL' else Signal.BEAR
                     print(f"\n[MANUAL TEST] {news}", flush=True)
-                    print(f"[GROQ] {sig_str} strength={strength} conf={conf:.2f} → TP 1% | SL 1%", flush=True)
+                    print(f"[GROQ] {sig_str} impact=HIGH strength={strength} conf={conf:.2f} → TP 1% | SL 1%", flush=True)
                     if bot:
                         bot.execute_trade(signal)
-                body = {"source": "groq", "signal": sig_str, "strength": strength, "confidence": conf}
+                body = {"source": "groq", "signal": sig_str, "impact": impact, "strength": strength, "confidence": conf}
             else:
                 signal = get_sentiment(news, conflict_mode=CONFLICT_MODE)
                 print(f"\n[MANUAL TEST] {news}", flush=True)
                 print(f"[SENTIMENT] {signal.value} (fallback)", flush=True)
                 if signal != Signal.NEUTRAL and bot:
                     bot.execute_trade(signal)
-                body = {"source": "keyword", "signal": signal.value, "strength": 1}
+                body = {"source": "keyword", "signal": signal.value, "impact": "HIGH", "strength": 1}
 
             self.send_response(200)
             self.send_header('Content-type', 'application/json')
