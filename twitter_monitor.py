@@ -4,6 +4,7 @@ import time
 import logging
 import threading
 import asyncio
+import random
 from twikit import Client
 
 class TwitterMonitor:
@@ -18,9 +19,13 @@ class TwitterMonitor:
         self.callback = None
         self.client = None
         self.loop = None
-        self.consecutive_errors = 0
-        self.max_errors = 10
-        self.primed = False   # <-- NEW: don't trade on the first poll
+
+        # --- Error handling state ---
+        self._consecutive_errors = 0        # only REAL errors, not empty polls
+        self._consecutive_503s = 0           # specifically upstream failures
+        self._circuit_open_until = 0.0       # epoch seconds
+        self._max_errors_before_circuit = 5
+        self._circuit_cooldown = 300         # 5 minutes
 
     def init_client(self):
         try:
@@ -29,49 +34,44 @@ class TwitterMonitor:
                 'auth_token': self.auth_token,
                 'ct0': self.ct0
             })
-            logging.info(f"[TWITTER] twifork client initialized for @{self.target_user}")
+            # Fix for upstream resets: force Connection: close
+            try:
+                self.client.http.headers['Connection'] = 'close'
+            except Exception:
+                pass
+            logging.info(f"[TWITTER] Client initialized for @{self.target_user}")
             return True
         except Exception as e:
-            logging.error(f"[TWITTER] Failed to init twifork client: {e}")
+            logging.error(f"[TWITTER] Failed to init client: {e}")
             return False
 
-    async def async_get_latest_tweet(self):
+    async def _async_fetch_tweets(self):
         try:
             user = await self.client.get_user_by_screen_name(self.target_user)
             if user is None:
-                logging.warning(f"[TWITTER] Could not find user @{self.target_user}")
-                return None
-
+                logging.warning(f"[TWITTER] User @{self.target_user} not found")
+                return []
             tweets = await self.client.get_user_tweets(user.id, 'Tweets')
-            if tweets and len(tweets) > 0:
-                tweet = tweets[0]
-                return {
-                    'id': tweet.id,
-                    'text': tweet.text,
-                    'created_at': tweet.created_at,
-                    'link': f"https://x.com/{self.target_user}/status/{tweet.id}"
-                }
-            return None
+            return tweets or []
         except Exception as e:
-            raise e
+            # Classify the exception
+            err_str = str(e).lower()
+            if '503' in err_str or 'servererror' in err_str or 'upstream' in err_str:
+                raise ServerUnavailableError(str(e)) from e
+            raise
 
-    def get_latest_tweet_sync(self):
+    def _fetch_tweets_sync(self):
         if self.loop is None:
             self.loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self.loop)
-        return self.loop.run_until_complete(self.async_get_latest_tweet())
+        return self.loop.run_until_complete(self._async_fetch_tweets())
 
     def start(self, callback):
-        if not self.target_user:
-            logging.error("[TWITTER] No target user specified.")
-            return False
-        if not self.auth_token or not self.ct0:
-            logging.error("[TWITTER] auth_token or ct0 missing.")
+        if not self.target_user or not self.auth_token or not self.ct0:
+            logging.error("[TWITTER] Missing credentials")
             return False
         if not self.init_client():
-            logging.error("[TWITTER] Failed to initialize twifork client.")
             return False
-
         self.callback = callback
         self.running = True
         self.thread = threading.Thread(target=self._poll_loop, daemon=True)
@@ -88,63 +88,62 @@ class TwitterMonitor:
 
     def _poll_loop(self):
         while self.running:
+            # --- Circuit breaker check ---
+            if time.time() < self._circuit_open_until:
+                remaining = int(self._circuit_open_until - time.time())
+                logging.warning(f"[TWITTER] Circuit open — sleeping {remaining}s")
+                time.sleep(min(remaining, 60))
+                continue
+
             try:
-                tweet = self.get_latest_tweet_sync()
+                tweets = self._fetch_tweets_sync()
 
-                if tweet:
-                    tweet_id = tweet.get('id')
-                    tweet_text = tweet.get('text', '')
+                # SUCCESS: reset all error counters
+                self._consecutive_errors = 0
+                self._consecutive_503s = 0
 
-                    # ---- PRIME ON FIRST POLL: record baseline, DO NOT trade ----
-                    if not self.primed:
-                        self.last_tweet_id = tweet_id
-                        self.primed = True
-                        logging.info(f"[TWITTER] Primed. Baseline tweet ID = {tweet_id}. Waiting for NEW tweets only.")
-                        time.sleep(self.poll_interval)
-                        continue
-
-                    # ---- NORMAL FLOW: only trade if ID is different from baseline ----
-                    if tweet_id and str(tweet_id) != str(self.last_tweet_id):
-                        logging.info(f"[TWITTER] NEW TWEET from @{self.target_user}: {tweet_text[:100]}...")
+                if tweets:
+                    latest = tweets[0]
+                    tweet_id = latest.id
+                    if str(tweet_id) != str(self.last_tweet_id):
+                        logging.info(f"[TWITTER] NEW TWEET: {latest.text[:100]}...")
                         if self.callback:
-                            self.callback(tweet)
+                            self.callback({
+                                'id': tweet_id,
+                                'text': latest.text,
+                                'created_at': latest.created_at,
+                                'link': f"https://x.com/{self.target_user}/status/{tweet_id}"
+                            })
                         self.last_tweet_id = tweet_id
-                        self.consecutive_errors = 0
-                    else:
-                        logging.debug("[TWITTER] No new tweet.")
                 else:
-                    self.consecutive_errors += 1
-                    if self.consecutive_errors == 1:
-                        logging.info("[TWITTER] No tweet fetched this cycle.")
-                    elif self.consecutive_errors > 5:
-                        logging.warning(f"[TWITTER] {self.consecutive_errors} consecutive empty polls.")
+                    logging.debug("[TWITTER] No new tweet (empty poll — not an error)")
 
-                if self.consecutive_errors > self.max_errors:
-                    backoff = min(self.poll_interval * 3, 60)
-                    logging.warning(f"[TWITTER] Backing off for {backoff}s due to {self.consecutive_errors} errors.")
-                    time.sleep(backoff)
+            except ServerUnavailableError as e:
+                # 503: increment both counters, open circuit if threshold reached
+                self._consecutive_errors += 1
+                self._consecutive_503s += 1
+                logging.warning(f"[TWITTER] 503 upstream error ({self._consecutive_503s}/{self._max_errors_before_circuit}): {e}")
 
-                time.sleep(self.poll_interval)
+                if self._consecutive_503s >= self._max_errors_before_circuit:
+                    self._circuit_open_until = time.time() + self._circuit_cooldown
+                    logging.error(f"[TWITTER] Circuit OPEN for {self._circuit_cooldown}s after {self._max_errors_before_circuit} consecutive 503s")
+                    self._consecutive_503s = 0
+                else:
+                    # Exponential backoff but capped at 30 s
+                    backoff = min(self.poll_interval * (2 ** self._consecutive_503s), 30)
+                    jitter = random.uniform(0, 3)
+                    time.sleep(backoff + jitter)
+
             except Exception as e:
-                msg = str(e)
-                if '429' in msg or 'Rate limit' in msg:
-                    reset_ts = None
-                    try:
-                        if hasattr(e, 'response') and e.response is not None:
-                            reset_ts = e.response.headers.get('x-rate-limit-reset')
-                    except Exception:
-                        pass
-                    if reset_ts:
-                        try:
-                            wait = max(0, int(reset_ts) - int(time.time())) + 5
-                        except Exception:
-                            wait = 900
-                    else:
-                        wait = 900
-                    logging.warning(f"[TWITTER] Rate limit hit. Waiting {wait}s until reset.")
-                    time.sleep(wait)
-                else:
-                    self.consecutive_errors += 1
-                    backoff = min(self.poll_interval * (2 ** min(self.consecutive_errors, 5)), 300)
-                    logging.warning(f"[TWITTER] Error: {e}. Backing off {backoff}s.")
-                    time.sleep(backoff)
+                # Non-503 error: count, but do not open circuit as aggressively
+                self._consecutive_errors += 1
+                logging.warning(f"[TWITTER] Error ({self._consecutive_errors}): {e}")
+                time.sleep(min(self.poll_interval * 2, 60))
+
+            finally:
+                time.sleep(self.poll_interval)
+
+
+class ServerUnavailableError(Exception):
+    """X returned 503 — upstream unavailable."""
+    pass
