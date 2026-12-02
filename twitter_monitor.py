@@ -7,6 +7,11 @@ import asyncio
 import random
 from twikit import Client
 
+class ServerUnavailableError(Exception):
+    """X returned 503 — upstream unavailable."""
+    pass
+
+
 class TwitterMonitor:
     def __init__(self, target_user, auth_token, ct0, poll_interval=20):
         self.target_user = target_user
@@ -15,26 +20,40 @@ class TwitterMonitor:
         self.poll_interval = poll_interval
         self.last_tweet_id = None
         self.running = False
-        self.thread = None
+        self.poll_thread = None
+        self.watchdog_thread = None
         self.callback = None
         self.client = None
         self.loop = None
 
-        # --- Error handling state ---
-        self._consecutive_errors = 0        # only REAL errors, not empty polls
-        self._consecutive_503s = 0           # specifically upstream failures
-        self._circuit_open_until = 0.0       # epoch seconds
+        # Error handling
+        self._consecutive_errors = 0
+        self._consecutive_503s = 0
+        self._circuit_open_until = 0.0
         self._max_errors_before_circuit = 5
-        self._circuit_cooldown = 300         # 5 minutes
+        self._circuit_cooldown = 300
 
+        # Watchdog state
+        self._last_poll_at = 0.0
+        self._poll_count = 0
+
+        # Install global excepthook so a dead daemon thread is never silent again
+        threading.excepthook = self._thread_excepthook
+
+    # ---------- EXCEPTHOOK ----------
+    def _thread_excepthook(self, args):
+        """Log any uncaught exception from any daemon thread."""
+        logging.critical(
+            f"[TWITTER] UNCAUGHT EXCEPTION in thread {args.thread.name if args.thread else '?'}: "
+            f"{args.exc_type.__name__}: {args.exc_value}"
+        )
+        # Do not re-raise — let the watchdog restart the poll loop.
+
+    # ---------- CLIENT ----------
     def init_client(self):
         try:
             self.client = Client('en-US', impersonate='chrome124')
-            self.client.set_cookies({
-                'auth_token': self.auth_token,
-                'ct0': self.ct0
-            })
-            # Fix for upstream resets: force Connection: close
+            self.client.set_cookies({'auth_token': self.auth_token, 'ct0': self.ct0})
             try:
                 self.client.http.headers['Connection'] = 'close'
             except Exception:
@@ -45,62 +64,131 @@ class TwitterMonitor:
             logging.error(f"[TWITTER] Failed to init client: {e}")
             return False
 
+    # ---------- ASYNC FETCH ----------
     async def _async_fetch_tweets(self):
         try:
-            user = await self.client.get_user_by_screen_name(self.target_user)
+            user = await asyncio.wait_for(
+                self.client.get_user_by_screen_name(self.target_user),
+                timeout=15.0
+            )
             if user is None:
                 logging.warning(f"[TWITTER] User @{self.target_user} not found")
                 return []
-            tweets = await self.client.get_user_tweets(user.id, 'Tweets')
+            tweets = await asyncio.wait_for(
+                self.client.get_user_tweets(user.id, 'Tweets'),
+                timeout=15.0
+            )
             return tweets or []
+        except asyncio.TimeoutError:
+            raise ServerUnavailableError("twikit call timed out after 15s") from None
         except Exception as e:
-            # Classify the exception
-            err_str = str(e).lower()
-            if '503' in err_str or 'servererror' in err_str or 'upstream' in err_str:
+            err = str(e).lower()
+            if '503' in err or 'servererror' in err or 'upstream' in err:
                 raise ServerUnavailableError(str(e)) from e
             raise
 
     def _fetch_tweets_sync(self):
-        if self.loop is None:
+        if self.loop is None or self.loop.is_closed():
             self.loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self.loop)
         return self.loop.run_until_complete(self._async_fetch_tweets())
 
+    # ---------- START ----------
     def start(self, callback):
         if not self.target_user or not self.auth_token or not self.ct0:
             logging.error("[TWITTER] Missing credentials")
             return False
         if not self.init_client():
             return False
+
         self.callback = callback
         self.running = True
-        self.thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self.thread.start()
+
+        self.poll_thread = threading.Thread(
+            target=self._poll_loop,
+            name="twitter-poll",
+            daemon=True
+        )
+        self.poll_thread.start()
+
+        self.watchdog_thread = threading.Thread(
+            target=self._watchdog_loop,
+            name="twitter-watchdog",
+            daemon=True
+        )
+        self.watchdog_thread.start()
+
         logging.info(f"[TWITTER] Started — polling @{self.target_user} every {self.poll_interval}s")
+        logging.info("[TWITTER] Watchdog active — dead poll thread will be restarted automatically")
         return True
 
-    def stop(self):
-        self.running = False
-        if self.thread:
-            self.thread.join(timeout=5)
-        if self.loop:
-            self.loop.close()
+    # ---------- WATCHDOG ----------
+    def _watchdog_loop(self):
+        """
+        Every 30s, check that the poll thread is alive and that it has polled
+        within the last (poll_interval * 3 + 30) seconds. If not, restart it.
+        """
+        while self.running:
+            time.sleep(30)
+            if not self.running:
+                break
 
+            now = time.time()
+            stale_after = (self.poll_interval * 3) + 30
+
+            poll_alive = self.poll_thread is not None and self.poll_thread.is_alive()
+            poll_fresh = (now - self._last_poll_at) < stale_after
+
+            if not poll_alive:
+                logging.critical("[WATCHDOG] Poll thread is DEAD — restarting.")
+                self._restart_poll_thread()
+            elif not poll_fresh:
+                logging.critical(
+                    f"[WATCHDOG] Poll thread alive but STALE — no poll for {int(now - self._last_poll_at)}s. "
+                    f"Force-restarting."
+                )
+                self._restart_poll_thread()
+
+    def _restart_poll_thread(self):
+        try:
+            if self.poll_thread is not None:
+                # We cannot kill a hung thread cleanly; abandon it and start a new one.
+                # The old thread will be garbage collected once its blocking call returns
+                # or the process restarts. The new thread takes over polling.
+                pass
+            self.poll_thread = threading.Thread(
+                target=self._poll_loop,
+                name=f"twitter-poll-{int(time.time())}",
+                daemon=True
+            )
+            self._last_poll_at = time.time()
+            self.poll_thread.start()
+            logging.info("[WATCHDOG] New poll thread started.")
+        except Exception as e:
+            logging.critical(f"[WATCHDOG] Failed to restart poll thread: {e}")
+
+    # ---------- POLL LOOP ----------
     def _poll_loop(self):
         while self.running:
-            # --- Circuit breaker check ---
-            if time.time() < self._circuit_open_until:
-                remaining = int(self._circuit_open_until - time.time())
-                logging.warning(f"[TWITTER] Circuit open — sleeping {remaining}s")
-                time.sleep(min(remaining, 60))
-                continue
-
             try:
+                self._last_poll_at = time.time()
+                self._poll_count += 1
+
+                if self._poll_count % 10 == 1:
+                    logging.info(f"[TWITTER] Heartbeat — poll #{self._poll_count}")
+
+                if time.time() < self._circuit_open_until:
+                    remaining = int(self._circuit_open_until - time.time())
+                    logging.warning(f"[TWITTER] Circuit open — sleeping {remaining}s")
+                    time.sleep(min(remaining, 60))
+                    continue
+
                 tweets = self._fetch_tweets_sync()
 
-                # SUCCESS: reset all error counters
+                # SUCCESS resets both counters
                 self._consecutive_errors = 0
                 self._consecutive_503s = 0
+                self._last_poll_at = time.time()
 
                 if tweets:
                     latest = tweets[0]
@@ -119,31 +207,36 @@ class TwitterMonitor:
                     logging.debug("[TWITTER] No new tweet (empty poll — not an error)")
 
             except ServerUnavailableError as e:
-                # 503: increment both counters, open circuit if threshold reached
                 self._consecutive_errors += 1
                 self._consecutive_503s += 1
-                logging.warning(f"[TWITTER] 503 upstream error ({self._consecutive_503s}/{self._max_errors_before_circuit}): {e}")
-
+                logging.warning(
+                    f"[TWITTER] 503 upstream ({self._consecutive_503s}/{self._max_errors_before_circuit}): {e}"
+                )
                 if self._consecutive_503s >= self._max_errors_before_circuit:
                     self._circuit_open_until = time.time() + self._circuit_cooldown
-                    logging.error(f"[TWITTER] Circuit OPEN for {self._circuit_cooldown}s after {self._max_errors_before_circuit} consecutive 503s")
+                    logging.error(
+                        f"[TWITTER] Circuit OPEN for {self._circuit_cooldown}s after "
+                        f"{self._max_errors_before_circuit} consecutive 503s"
+                    )
                     self._consecutive_503s = 0
                 else:
-                    # Exponential backoff but capped at 30 s
                     backoff = min(self.poll_interval * (2 ** self._consecutive_503s), 30)
-                    jitter = random.uniform(0, 3)
-                    time.sleep(backoff + jitter)
+                    time.sleep(backoff + random.uniform(0, 3))
 
             except Exception as e:
-                # Non-503 error: count, but do not open circuit as aggressively
                 self._consecutive_errors += 1
-                logging.warning(f"[TWITTER] Error ({self._consecutive_errors}): {e}")
+                logging.warning(
+                    f"[TWITTER] Error ({self._consecutive_errors}): {type(e).__name__}: {e}"
+                )
                 time.sleep(min(self.poll_interval * 2, 60))
 
             finally:
                 time.sleep(self.poll_interval)
 
-
-class ServerUnavailableError(Exception):
-    """X returned 503 — upstream unavailable."""
-    pass
+    # ---------- STOP ----------
+    def stop(self):
+        self.running = False
+        if self.poll_thread:
+            self.poll_thread.join(timeout=5)
+        if self.loop and not self.loop.is_closed():
+            self.loop.close()
