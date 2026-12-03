@@ -1,3 +1,12 @@
+import threading
+
+def _log_thread_exception(args):
+    logging.critical(
+        f"[THREAD DEATH] {args.thread.name if args.thread else '?'}: "
+        f"{args.exc_type.__name__}: {args.exc_value}"
+    )
+
+threading.excepthook = _log_thread_exception
 # twitter_monitor.py
 import os
 import time
