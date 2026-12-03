@@ -7,6 +7,7 @@ import asyncio
 import random
 from twikit import Client
 
+
 class ServerUnavailableError(Exception):
     """X returned 503 — upstream unavailable."""
     pass
@@ -26,21 +27,17 @@ class TwitterMonitor:
         self.client = None
         self.loop = None
 
-        # Error handling
         self._consecutive_errors = 0
         self._consecutive_503s = 0
         self._circuit_open_until = 0.0
         self._max_errors_before_circuit = 5
         self._circuit_cooldown = 300
 
-        # Watchdog state
         self._last_poll_at = 0.0
         self._poll_count = 0
 
-        # Log any uncaught exception from ANY daemon thread
         threading.excepthook = self._thread_excepthook
 
-    # ---------- EXCEPTHOOK ----------
     def _thread_excepthook(self, args):
         logging.critical(
             f"[TWITTER] UNCAUGHT EXCEPTION in thread "
@@ -48,9 +45,7 @@ class TwitterMonitor:
             f"{args.exc_type.__name__}: {args.exc_value}"
         )
 
-    # ---------- CLIENT WITH FALLBACK (LAYER 2) ----------
     def init_client(self):
-        # First attempt: generic "chrome" impersonation (not pinned to a stale version)
         try:
             self.client = Client('en-US', impersonate='chrome')
             logging.info("[TWITTER] Client initialized with impersonate='chrome'")
@@ -68,7 +63,6 @@ class TwitterMonitor:
                 'auth_token': self.auth_token,
                 'ct0': self.ct0
             })
-            # Force Connection: close to avoid upstream resets
             try:
                 self.client.http.headers['Connection'] = 'close'
             except Exception:
@@ -78,8 +72,12 @@ class TwitterMonitor:
             logging.error(f"[TWITTER] Failed to set cookies: {e}")
             return False
 
-    # ---------- ASYNC FETCH WITH TIMEOUT ----------
-    async def _async_fetch_tweets(self):
+    async def _async_fetch_newest_tweet(self):
+        """
+        Fetch the user's recent tweets and return the NEWEST one by numeric ID.
+        This skips the pinned tweet automatically because the pinned tweet has
+        an older (lower) Snowflake ID than the actual newest tweet.
+        """
         try:
             user = await asyncio.wait_for(
                 self.client.get_user_by_screen_name(self.target_user),
@@ -87,12 +85,38 @@ class TwitterMonitor:
             )
             if user is None:
                 logging.warning(f"[TWITTER] User @{self.target_user} not found")
-                return []
+                return None
+
             tweets = await asyncio.wait_for(
                 self.client.get_user_tweets(user.id, 'Tweets'),
                 timeout=15.0
             )
-            return tweets or []
+            if not tweets:
+                return None
+
+            # ---- THE FIX: pick the tweet with the highest numeric ID ----
+            # Tweet IDs are Snowflake IDs — monotonically increasing.
+            # The pinned tweet has an older ID and will never be the maximum.
+            newest = None
+            newest_id_int = -1
+            for t in tweets:
+                try:
+                    tid = int(str(t.id))
+                except (ValueError, TypeError):
+                    continue
+                if tid > newest_id_int:
+                    newest_id_int = tid
+                    newest = t
+
+            if newest is None:
+                return None
+
+            return {
+                'id': newest.id,
+                'text': newest.text,
+                'created_at': newest.created_at,
+                'link': f"https://x.com/{self.target_user}/status/{newest.id}"
+            }
         except asyncio.TimeoutError:
             raise ServerUnavailableError("twikit call timed out after 15s") from None
         except Exception as e:
@@ -101,13 +125,12 @@ class TwitterMonitor:
                 raise ServerUnavailableError(str(e)) from e
             raise
 
-    def _fetch_tweets_sync(self):
+    def _fetch_newest_sync(self):
         if self.loop is None or self.loop.is_closed():
             self.loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self.loop)
-        return self.loop.run_until_complete(self._async_fetch_tweets())
+        return self.loop.run_until_complete(self._async_fetch_newest_tweet())
 
-    # ---------- START ----------
     def start(self, callback):
         if not self.target_user or not self.auth_token or not self.ct0:
             logging.error("[TWITTER] Missing credentials")
@@ -136,7 +159,6 @@ class TwitterMonitor:
         logging.info("[TWITTER] Watchdog active — dead poll thread will be restarted automatically")
         return True
 
-    # ---------- WATCHDOG (LAYER 3) ----------
     def _watchdog_loop(self):
         while self.running:
             time.sleep(30)
@@ -172,7 +194,6 @@ class TwitterMonitor:
         except Exception as e:
             logging.critical(f"[WATCHDOG] Failed to restart poll thread: {e}")
 
-    # ---------- POLL LOOP (YOUR ORIGINAL, WITH THE BUG FIXED) ----------
     def _poll_loop(self):
         while self.running:
             try:
@@ -187,28 +208,40 @@ class TwitterMonitor:
                     time.sleep(min(remaining, 60))
                     continue
 
-                tweets = self._fetch_tweets_sync()
+                tweet = self._fetch_newest_sync()
 
                 # SUCCESS resets both counters
                 self._consecutive_errors = 0
                 self._consecutive_503s = 0
                 self._last_poll_at = time.time()
 
-                if tweets:
-                    latest = tweets[0]
-                    tweet_id = latest.id
-                    if str(tweet_id) != str(self.last_tweet_id):
-                        logging.info(f"[TWITTER] NEW TWEET: {latest.text[:100]}...")
-                        if self.callback:
-                            self.callback({
-                                'id': tweet_id,
-                                'text': latest.text,
-                                'created_at': latest.created_at,
-                                'link': f"https://x.com/{self.target_user}/status/{tweet_id}"
-                            })
+                if tweet:
+                    tweet_id = tweet.get('id')
+                    tweet_text = tweet.get('text', '')
+
+                    # ---- PRIME: record baseline, DO NOT trade ----
+                    if self.last_tweet_id is None:
                         self.last_tweet_id = tweet_id
+                        logging.info(
+                            f"[TWITTER] Primed. Baseline tweet ID = {tweet_id}. "
+                            f"Waiting for NEW tweets only."
+                        )
+                    else:
+                        # ---- NEW TWEET: ID is higher than the last seen ID ----
+                        try:
+                            is_new = int(str(tweet_id)) > int(str(self.last_tweet_id))
+                        except (ValueError, TypeError):
+                            is_new = str(tweet_id) != str(self.last_tweet_id)
+
+                        if is_new:
+                            logging.info(f"[TWITTER] NEW TWEET: {tweet_text[:100]}...")
+                            if self.callback:
+                                self.callback(tweet)
+                            self.last_tweet_id = tweet_id
+                        else:
+                            logging.debug("[TWITTER] No new tweet.")
                 else:
-                    logging.debug("[TWITTER] No new tweet (empty poll — not an error)")
+                    logging.debug("[TWITTER] No tweet returned this cycle (transient).")
 
             except ServerUnavailableError as e:
                 self._consecutive_errors += 1
@@ -237,7 +270,6 @@ class TwitterMonitor:
             finally:
                 time.sleep(self.poll_interval)
 
-    # ---------- STOP ----------
     def stop(self):
         self.running = False
         if self.poll_thread:
