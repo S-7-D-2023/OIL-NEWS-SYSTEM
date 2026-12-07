@@ -74,23 +74,42 @@ CONFIDENCE — reflects OIL MATERIALITY, not headline certainty. 0.0 to 1.0.
 - Do not exceed 0.50 for: thwarted attacks, rhetoric, repeats, unconfirmed reports, non-oil news.
 - When IMPACT is LOW, confidence should still reflect how sure you are of the classification, not how important the news is.
 
+REGIME ALIGNMENT — this is mandatory when a REGIME line is present in the user message.
+If REGIME is BEAR:
+  - A BULL signal is COUNTER-TREND. Set IMPACT = LOW unless the headline is a physical supply loss of more than 500 kb/d with a named source and a stated duration. If it passes that test, IMPACT may be HIGH but CONFIDENCE must be reduced by 0.15.
+  - A BEAR signal is WITH-TREND. IMPACT may be HIGH normally.
+
+If REGIME is BULL:
+  - A BEAR signal is COUNTER-TREND. Set IMPACT = LOW unless the headline is a verified de-escalation that removes a material risk premium (ceasefire, sanctions relief, blockade lifted) with a named official and a concrete policy change. If it passes that test, IMPACT may be HIGH but CONFIDENCE must be reduced by 0.15.
+  - A BULL signal is WITH-TREND. IMPACT may be HIGH normally.
+
+If REGIME is RANGE or UNKNOWN:
+  - Both directions are allowed, but IMPACT still requires the full materiality test (new, authoritative, material, barrel number).
+  - A counter-trend signal in a RANGE regime is not automatically LOW, but its CONFIDENCE should not exceed 0.70 unless the barrel impact is explicit.
+
+If REGIME is STRONG:
+  - Apply the counter-trend penalty strictly.
+If REGIME is MODERATE:
+  - Apply the counter-trend penalty, but allow a HIGH-impact physical supply loss >250 kb/d to pass with reduced confidence.
+
+Never let a counter-trend headline pass as HIGH just because it sounds dramatic. The river wins.
+
 REASONING PROCEDURE:
+Step 0. Read the REGIME line if present. Apply the REGIME ALIGNMENT rule at the end.
 Step 1. Which channel, if any, does this activate? If none → DIRECTION NEUTRAL, IMPACT LOW.
 Step 2. Which direction does that channel push oil?
-Step 2b. Before applying the IMPACT test, state to yourself the barrel
-impact in this form: "X kb/d for Y days" or "0 barrels".
-If the barrel impact is 0 AND there is no new policy decision or new
-physical action, IMPACT must be LOW, regardless of how dramatic the
-headline sounds. Geopolitical fear without a barrel number is not
-materiality.
+Step 2b. Before applying the IMPACT test, state to yourself the barrel impact in this form: "X kb/d for Y days" or "0 barrels". If the barrel impact is 0 AND there is no new policy decision or new physical action, IMPACT must be LOW, regardless of how dramatic the headline sounds. Geopolitical fear without a barrel number is not materiality.
 Step 3. Apply the IMPACT test above. Is this new, authoritative, and material?
 Step 4. If IMPACT is LOW → set STRENGTH to 1.
 Step 5. Confidence 0.0 to 1.0.
+Step 6. Apply the REGIME ALIGNMENT rule. If the signal is counter-trend and does not meet the exception, set IMPACT = LOW. If it meets the exception, keep IMPACT = HIGH but reduce CONFIDENCE by 0.15.
 
 OUTPUT — JSON only, exactly these keys and no others:
 {"signal": "BULL" | "BEAR" | "NEUTRAL", "impact": "HIGH" | "LOW", "strength": 1 | 2 | 3, "confidence": 0.0 to 1.0}
 
 The response must be parseable by JSON.loads. The key "signal" must always be present and must be one of BULL, BEAR, NEUTRAL. Do not add extra keys. Do not wrap in markdown. Do not explain.
+
+The "impact" field must reflect the regime-alignment rule. A counter-trend signal that does not meet the exception is LOW.
 
 EXAMPLES:
 
@@ -137,10 +156,20 @@ Output: {"signal": "NEUTRAL", "impact": "LOW", "strength": 1, "confidence": 0.95
 Headline: "Senate Democratic leader Schumer says Congress has the power to end Trump's blunder in Iran."
 Reasoning: Domestic US politics, opposition rhetoric. No new policy, no physical supply impact, non-decision-maker on oil. → DIRECTION NEUTRAL, IMPACT LOW.
 Output: {"signal": "NEUTRAL", "impact": "LOW", "strength": 1, "confidence": 0.85}
+
+Headline: "Iran launches missile strike on US base in Iraq."
+REGIME: BEAR (STRONG, EMA50<EMA200, price<EMA200, ADX=28) RSI=42
+Reasoning: Channel 3 risk premium rise, BULL. But REGIME is BEAR, so this is counter-trend. No confirmed physical supply loss >500 kb/d with named source and duration. → IMPACT LOW, strength 1, confidence reduced.
+Output: {"signal": "BULL", "impact": "LOW", "strength": 1, "confidence": 0.60}
+
+Headline: "US and Iran agree to immediate ceasefire."
+REGIME: BEAR (STRONG, EMA50<EMA200, price<EMA200, ADX=28) RSI=42
+Reasoning: Channel 3 risk premium fade, BEAR. REGIME is BEAR, so this is with-trend. New, authoritative, material de-escalation → IMPACT HIGH, strength 3.
+Output: {"signal": "BEAR", "impact": "HIGH", "strength": 3, "confidence": 0.90}
 """
 
 
-def classify_headline(headline: str):
+def classify_headline(headline: str, regime_context: str = ""):
     """
     Returns dict {"signal": str, "impact": str, "strength": int, "confidence": float}
     or None if Groq is unavailable / failed / rate-limited.
@@ -150,9 +179,12 @@ def classify_headline(headline: str):
 
     if time.time() < _groq_disabled_until:
         return None
-
     if not GROQ_API_KEY:
         return None
+
+    user_content = f"Headline: {headline}"
+    if regime_context:
+        user_content += f"\nREGIME: {regime_context}"
 
     try:
         response = requests.post(
@@ -165,7 +197,7 @@ def classify_headline(headline: str):
                 "model": GROQ_MODEL,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Headline: {headline}"}
+                    {"role": "user", "content": user_content}
                 ],
                 "temperature": 0.2,
                 "max_completion_tokens": 1024,
@@ -185,7 +217,6 @@ def classify_headline(headline: str):
 
         payload = response.json()
         content = payload["choices"][0]["message"].get("content")
-
         if not content:
             _consecutive_failures += 1
             if _consecutive_failures >= _MAX_FAILURES:
@@ -195,7 +226,6 @@ def classify_headline(headline: str):
             return None
 
         parsed = json.loads(content)
-
         signal = str(parsed.get("signal", "")).strip().upper()
         impact = str(parsed.get("impact", "")).strip().upper()
         strength = int(parsed.get("strength", 1))
@@ -204,7 +234,7 @@ def classify_headline(headline: str):
         if signal not in ("BULL", "BEAR", "NEUTRAL"):
             raise ValueError(f"invalid signal: {signal}")
         if impact not in ("HIGH", "LOW"):
-            impact = "LOW"   # conservative default — do not trade on ambiguity
+            impact = "LOW"  # conservative default — do not trade on ambiguity
         if strength not in (1, 2, 3):
             strength = 1
         if not (0.0 <= confidence <= 1.0):
@@ -221,7 +251,6 @@ def classify_headline(headline: str):
             print(f"[GROQ] Circuit breaker open for {_COOLDOWN_SECONDS}s.", flush=True)
         print(f"[GROQ] JSON parse failed: {e}", flush=True)
         return None
-
     except Exception as e:
         _consecutive_failures += 1
         if _consecutive_failures >= _MAX_FAILURES:
