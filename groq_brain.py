@@ -77,6 +77,12 @@ CONFIDENCE — reflects OIL MATERIALITY, not headline certainty. 0.0 to 1.0.
 REASONING PROCEDURE:
 Step 1. Which channel, if any, does this activate? If none → DIRECTION NEUTRAL, IMPACT LOW.
 Step 2. Which direction does that channel push oil?
+Step 2b. Before applying the IMPACT test, state to yourself the barrel
+impact in this form: "X kb/d for Y days" or "0 barrels".
+If the barrel impact is 0 AND there is no new policy decision or new
+physical action, IMPACT must be LOW, regardless of how dramatic the
+headline sounds. Geopolitical fear without a barrel number is not
+materiality.
 Step 3. Apply the IMPACT test above. Is this new, authoritative, and material?
 Step 4. If IMPACT is LOW → set STRENGTH to 1.
 Step 5. Confidence 0.0 to 1.0.
