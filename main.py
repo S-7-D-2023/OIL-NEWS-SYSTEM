@@ -12,12 +12,14 @@ import threading
 import hmac
 import hashlib
 from datetime import datetime
+
 import requests
 from binance.client import Client as BinanceClient
 from binance.enums import *
 from binance.exceptions import BinanceAPIException
 from binance import ThreadedWebsocketManager
 from dotenv import load_dotenv
+
 from sentiment import get_sentiment, Signal
 from twitter_monitor import TwitterMonitor
 from groq_brain import classify_headline
@@ -36,10 +38,11 @@ FALLBACK_SYMBOL = os.getenv("FALLBACK_SYMBOL", "BZUSDT")
 ENV_LEVERAGE = int(os.getenv("LEVERAGE", "20"))
 LEVERAGE = 20 if ENV_LEVERAGE == 10 else ENV_LEVERAGE
 if ENV_LEVERAGE == 10:
-    print("⚠️  LEVERAGE env is 10 — forcing 20x.", flush=True)
+    print("⚠️ LEVERAGE env is 10 — forcing 20x.", flush=True)
 
 POSITION_PERCENT = float(os.getenv("POSITION_PERCENT", "0.5"))
 COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "0"))
+
 SL_PERCENT = float(os.getenv("SL_PERCENT", "0.01"))
 TP_PERCENT = float(os.getenv("TP_PERCENT", "0.01"))
 FEE_RATE = float(os.getenv("FEE_RATE", "0.0004"))
@@ -48,8 +51,11 @@ CONFLICT_MODE = os.getenv("CONFLICT_MODE", "BEAR_BIAS")
 BINANCE_API_KEY = os.getenv("BINANCE_API_KEY")
 BINANCE_SECRET = os.getenv("BINANCE_SECRET")
 
-logging.basicConfig(stream=sys.stdout, level=logging.INFO,
-                    format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(
+    stream=sys.stdout,
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
 
 
 def parse_ban_until_ms(exc):
@@ -159,7 +165,7 @@ class FuturesAccount:
         self.position = 0
         self.entry_price = None
         self.realized_pnl += pnl
-        print(f"[CLOSE SHORT] PnL: ${pnl:.2f} | Fee: {fee:.2f}", flush=True)
+        print(f"[CLOSE SHORT] PnL: ${pnl:.2f} | Fee: ${fee:.2f}", flush=True)
 
 
 # ==================== OIL BOT ====================
@@ -181,16 +187,19 @@ class OilBot:
         self.min_qty = None
         self.step_size = None
         self.min_notional = None
-
         self._ws_price = None
         self._ws_manager = None
         self._ws_stream_key = None
-
         self.twitter_monitor = None
         self.twitter_target = os.getenv("TWITTER_TARGET_USER")
         self.twitter_auth = os.getenv("TWITTER_AUTH_TOKEN") or os.getenv("TWITTER_AUTH_TOKEN_1")
         self.twitter_ct0 = os.getenv("TWITTER_CT0")
         self.twitter_interval = int(os.getenv("TWITTER_POLL_INTERVAL", "20"))
+
+        # Regime cache
+        self._regime_cache = None
+        self._regime_cache_time = 0
+        self._regime_cache_ttl = 900  # 15 minutes
 
     # ---------- WEBSOCKET ----------
     def start_ws_price_stream(self):
@@ -201,7 +210,6 @@ class OilBot:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
             nest_asyncio.apply(loop)
-
             self._ws_manager = ThreadedWebsocketManager(
                 api_key=BINANCE_API_KEY,
                 api_secret=BINANCE_SECRET
@@ -250,7 +258,6 @@ class OilBot:
     def init_binance_rest(self):
         try:
             self.client = BinanceClient(BINANCE_API_KEY, BINANCE_SECRET)
-
             for attempt in range(5):
                 try:
                     info = safe_binance_call(self.client.futures_exchange_info)
@@ -298,7 +305,6 @@ class OilBot:
                     print(f"[WARN] Margin type skipped: {e}", flush=True)
 
             print(f"[INIT] REST init complete. Symbol: {self.active_symbol}", flush=True)
-
         except Exception as e:
             print(f"[ERROR] REST init failed: {e}", flush=True)
 
@@ -306,7 +312,6 @@ class OilBot:
     def fetch_price(self):
         if self._ws_price is not None and self._ws_price > 0:
             return self._ws_price
-
         now = time.time()
         if self._price_cache and (now - self._price_cache_time) < self._price_cache_ttl:
             return self._price_cache
@@ -336,8 +341,11 @@ class OilBot:
         for attempt in range(3):
             try:
                 order = self.client.futures_create_order(
-                    symbol=self.active_symbol, side=side,
-                    type=FUTURE_ORDER_TYPE_MARKET, quantity=quantity)
+                    symbol=self.active_symbol,
+                    side=side,
+                    type=FUTURE_ORDER_TYPE_MARKET,
+                    quantity=quantity
+                )
                 print(f"[MARKET ORDER] {order}", flush=True)
                 return order
             except BinanceAPIException as e:
@@ -364,14 +372,16 @@ class OilBot:
         for attempt in range(3):
             try:
                 order = self.client.futures_create_algo_order(
-                    symbol=self.active_symbol, side=side,
+                    symbol=self.active_symbol,
+                    side=side,
                     type=FUTURE_ORDER_TYPE_STOP_MARKET,
                     quantity=quantity,
                     triggerPrice=round(stop_price, 2),
                     workingType='MARK_PRICE',
                     reduceOnly=True,
                     algoType='CONDITIONAL',
-                    priceProtect=True)
+                    priceProtect=True
+                )
                 print(f"[STOP LOSS] ✅ AlgoId: {order.get('algoId', 'N/A')} | Trigger: ${stop_price:.2f}", flush=True)
                 return order
             except BinanceAPIException as e:
@@ -398,14 +408,16 @@ class OilBot:
         for attempt in range(3):
             try:
                 order = self.client.futures_create_algo_order(
-                    symbol=self.active_symbol, side=side,
+                    symbol=self.active_symbol,
+                    side=side,
                     type=FUTURE_ORDER_TYPE_TAKE_PROFIT_MARKET,
                     quantity=quantity,
                     triggerPrice=round(tp_price, 2),
                     workingType='MARK_PRICE',
                     reduceOnly=True,
                     algoType='CONDITIONAL',
-                    priceProtect=True)
+                    priceProtect=True
+                )
                 print(f"[TAKE PROFIT] ✅ AlgoId: {order.get('algoId', 'N/A')} | Trigger: ${tp_price:.2f}", flush=True)
                 return order
             except BinanceAPIException as e:
@@ -425,12 +437,8 @@ class OilBot:
                     return None
         return None
 
-    # ---------- POSITION SYNC (RETURNS SUCCESS/FAILURE) ----------
+    # ---------- POSITION SYNC ----------
     def sync_position_from_exchange(self):
-        """
-        Returns True if the exchange position was read successfully.
-        Returns False on any error — the caller must NOT touch orders or trade.
-        """
         try:
             positions = self.client.futures_position_information(symbol=self.active_symbol)
             for pos in positions:
@@ -449,16 +457,11 @@ class OilBot:
             print(f"[WARN] Position sync FAILED — refusing to cancel orders or trade: {e}", flush=True)
             return False
 
-    # ---------- CANCEL ALL ALGO ORDERS (ONLY WHEN POSITION == 0 IS CONFIRMED) ----------
+    # ---------- CANCEL ALL ALGO ORDERS ----------
     def cancel_all_algo_orders(self):
-        """
-        Cancel every open algo (conditional) order on this symbol.
-        MUST only be called after sync_position_from_exchange() returned True
-        AND self.account.position == 0.
-        """
         try:
             timestamp = int(time.time() * 1000)
-            qs = f"symbol={self.active_symbol}&timestamp={timestamp}"
+            qs = f"symbol={self.active_symbol}×tamp={timestamp}"
             sig = hmac.new(BINANCE_SECRET.encode(), qs.encode(), hashlib.sha256).hexdigest()
             url = f"https://fapi.binance.com/fapi/v1/algoOpenOrders?{qs}&signature={sig}"
             r = requests.delete(url, headers={"X-MBX-APIKEY": BINANCE_API_KEY}, timeout=10)
@@ -471,6 +474,96 @@ class OilBot:
             print(f"[CLEANUP] Cancel-all error: {e}", flush=True)
             return False
 
+    # ---------- REGIME ----------
+    def _ema(self, values, period):
+        if len(values) < period:
+            return None
+        k = 2.0 / (period + 1)
+        ema = sum(values[:period]) / period
+        for v in values[period:]:
+            ema = v * k + ema * (1 - k)
+        return ema
+
+    def _adx(self, highs, lows, closes, period=14):
+        if len(closes) < period + 1:
+            return None
+        trs, plus_dm, minus_dm = [], [], []
+        for i in range(1, len(closes)):
+            tr = max(highs[i] - lows[i],
+                     abs(highs[i] - closes[i - 1]),
+                     abs(lows[i] - closes[i - 1]))
+            up = highs[i] - highs[i - 1]
+            down = lows[i - 1] - lows[i]
+            plus_dm.append(up if up > down and up > 0 else 0.0)
+            minus_dm.append(down if down > up and down > 0 else 0.0)
+            trs.append(tr)
+        if len(trs) < period:
+            return None
+        atr = sum(trs[-period:]) / period
+        if atr == 0:
+            return None
+        plus_di = 100 * (sum(plus_dm[-period:]) / period) / atr
+        minus_di = 100 * (sum(minus_dm[-period:]) / period) / atr
+        dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di) if (plus_di + minus_di) else 0
+        return dx
+
+    def _rsi(self, closes, period=14):
+        if len(closes) < period + 1:
+            return None
+        gains, losses = [], []
+        for i in range(1, len(closes)):
+            d = closes[i] - closes[i - 1]
+            gains.append(max(d, 0))
+            losses.append(max(-d, 0))
+        avg_gain = sum(gains[-period:]) / period
+        avg_loss = sum(losses[-period:]) / period
+        if avg_loss == 0:
+            return 100.0
+        rs = avg_gain / avg_loss
+        return 100 - (100 / (1 + rs))
+
+    def get_regime_context(self):
+        now = time.time()
+        if self._regime_cache and (now - self._regime_cache_time) < self._regime_cache_ttl:
+            return self._regime_cache
+
+        try:
+            klines = self.client.futures_klines(
+                symbol=self.active_symbol, interval="1d", limit=250
+            )
+            closes = [float(k[4]) for k in klines]
+            highs = [float(k[2]) for k in klines]
+            lows = [float(k[3]) for k in klines]
+
+            ema50 = self._ema(closes, 50)
+            ema200 = self._ema(closes, 200)
+            adx = self._adx(highs, lows, closes)
+            rsi = self._rsi(closes)
+            price = closes[-1]
+
+            if ema50 is None or ema200 is None:
+                regime = "RANGE (insufficient history)"
+            elif price > ema200 and ema50 > ema200:
+                strength = "STRONG" if (adx or 0) >= 25 else "MODERATE"
+                regime = f"BULL ({strength}, EMA50>EMA200, price>EMA200, ADX={adx:.0f})"
+            elif price < ema200 and ema50 < ema200:
+                strength = "STRONG" if (adx or 0) >= 25 else "MODERATE"
+                regime = f"BEAR ({strength}, EMA50<EMA200, price<EMA200, ADX={adx:.0f})"
+            else:
+                regime = f"RANGE (mixed, price={price:.2f}, EMA50={ema50:.2f}, EMA200={ema200:.2f})"
+
+            if rsi is not None:
+                regime += f" RSI={rsi:.0f}"
+
+            self._regime_cache = regime
+            self._regime_cache_time = now
+            print(f"[REGIME] {regime}", flush=True)
+            return regime
+
+        except Exception as e:
+            print(f"[REGIME] Failed to compute: {e}", flush=True)
+            return "RANGE (data unavailable)"
+
     # ---------- TWITTER ----------
     def init_twitter_monitor(self):
         if not self.twitter_target or not self.twitter_auth or not self.twitter_ct0:
@@ -480,13 +573,15 @@ class OilBot:
             target_user=self.twitter_target,
             auth_token=self.twitter_auth,
             ct0=self.twitter_ct0,
-            poll_interval=self.twitter_interval)
+            poll_interval=self.twitter_interval
+        )
 
         def on_new_tweet(tweet):
             text = tweet.get('text', '')
             print(f"\n[TWITTER] NEW TWEET: {text[:120]}...", flush=True)
 
-            result = classify_headline(text)
+            regime = self.get_regime_context()
+            result = classify_headline(text, regime_context=regime)
 
             if result is not None:
                 sig_str = result['signal']
@@ -527,22 +622,19 @@ class OilBot:
             print("[COOLDOWN]", flush=True)
             return
 
-        # ---------- SAFETY GATE 1: POSITION SYNC ----------
-        # If we cannot read the position, we cancel nothing and trade nothing.
+        # SAFETY GATE 1: POSITION SYNC
         if not self.sync_position_from_exchange():
             print("[SKIP] Position could not be verified — no cancel, no trade.", flush=True)
             return
 
-        # ---------- SAFETY GATE 2: OPEN POSITION ----------
-        # If any position is open, do NOT touch its SL/TP and do NOT trade.
+        # SAFETY GATE 2: OPEN POSITION
         if self.account.position != 0:
             print(f"[SKIP] Position already open ({self.account.position}). Ignoring {signal.value}.", flush=True)
             return
 
-        # ---------- POSITION == 0 CONFIRMED. NOW AND ONLY NOW: CLEANUP ----------
+        # POSITION == 0 CONFIRMED. CLEANUP.
         self.cancel_all_algo_orders()
 
-        # ---------- BALANCE ----------
         balance = self.fetch_real_balance()
         if balance is None:
             print("[SKIP] Real balance unavailable — trade aborted.", flush=True)
@@ -553,8 +645,8 @@ class OilBot:
         if price is None:
             print("[ERROR] No price available.", flush=True)
             return
-
         self.account.update_price(price)
+
         equity = self.account.total_equity
         target_margin = equity * POSITION_PERCENT
         desired_value = target_margin * LEVERAGE
@@ -582,7 +674,8 @@ class OilBot:
         max_qty = round(max_qty, 8)
         max_value = max_qty * price
 
-        print(f"[MARGIN] price={price:.2f} equity={equity:.2f} target_margin={target_margin:.2f} position={position_value:.2f} margin_req={margin_req:.2f} free={free_margin:.2f}", flush=True)
+        print(f"[MARGIN] price={price:.2f} equity={equity:.2f} target_margin={target_margin:.2f} "
+              f"position={position_value:.2f} margin_req={margin_req:.2f} free={free_margin:.2f}", flush=True)
 
         if position_value > max_value:
             print(f"[MARGIN] Reducing to ${max_value:.2f}", flush=True)
@@ -593,7 +686,9 @@ class OilBot:
             print("[ERROR] After reduction below minimum. Cannot trade.", flush=True)
             return
 
-        print(f"[TRADE] {signal.value} | Price ${price:.2f} | Equity ${equity:.2f} | Margin ${position_value/LEVERAGE:.2f} | Position ${position_value:.2f} | Size {quantity:.8f} | SL {SL_PERCENT*100:.1f}% | TP {TP_PERCENT*100:.1f}%", flush=True)
+        print(f"[TRADE] {signal.value} | Price ${price:.2f} | Equity ${equity:.2f} | "
+              f"Margin ${position_value/LEVERAGE:.2f} | Position ${position_value:.2f} | "
+              f"Size {quantity:.8f} | SL {SL_PERCENT*100:.1f}% | TP {TP_PERCENT*100:.1f}%", flush=True)
 
         if signal == Signal.BULL:
             side, sl_side = SIDE_BUY, SIDE_SELL
@@ -608,14 +703,19 @@ class OilBot:
         if market_ok:
             self.sl_price = sl_price
             self.tp_price = tp_price
+
             sl_ok = self.place_stop_order(sl_side, quantity, sl_price)
             tp_ok = self.place_tp_order(sl_side, quantity, tp_price)
+
             if not sl_ok or not tp_ok:
                 print("[WARN] Algo SL/TP failed — manual monitor starting.", flush=True)
                 self.stop_monitoring = False
                 if self.monitor_thread is None or not self.monitor_thread.is_alive():
-                    self.monitor_thread = threading.Thread(target=self.monitor_position, daemon=True)
+                    self.monitor_thread = threading.Thread(
+                        target=self.monitor_position, daemon=True
+                    )
                     self.monitor_thread.start()
+
             self.account.open_position("BUY" if side == SIDE_BUY else "SELL", quantity, price)
             self.last_trade_time = time.time()
 
@@ -629,6 +729,7 @@ class OilBot:
                 time.sleep(0.5)
                 continue
             self.account.update_price(price)
+
             if self.account.position > 0:
                 if price <= self.sl_price:
                     print(f"[SL HIT] Long at ${price:.2f}", flush=True)
@@ -660,6 +761,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 
 bot = None
 
+
 class RequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         path = getattr(self, 'path', None)
@@ -688,18 +790,22 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b'Invalid JSON')
                 return
+
             if not news:
                 self.send_response(400)
                 self.end_headers()
                 self.wfile.write(b'Missing "news"')
                 return
 
-            result = classify_headline(news)
+            regime = bot.get_regime_context() if bot else ""
+            result = classify_headline(news, regime_context=regime)
+
             if result is not None:
                 sig_str = result['signal']
                 impact = result['impact']
                 strength = result['strength']
                 conf = result['confidence']
+
                 if sig_str == 'NEUTRAL':
                     print(f"\n[MANUAL TEST] {news}", flush=True)
                     print(f"[GROQ] NEUTRAL | impact={impact} | conf={conf:.2f} — no trade.", flush=True)
@@ -712,14 +818,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                     print(f"[GROQ] {sig_str} impact=HIGH strength={strength} conf={conf:.2f} → TP 1% | SL 1%", flush=True)
                     if bot:
                         bot.execute_trade(signal)
-                body = {"source": "groq", "signal": sig_str, "impact": impact, "strength": strength, "confidence": conf}
+
+                body = {"source": "groq", "signal": sig_str, "impact": impact,
+                        "strength": strength, "confidence": conf}
             else:
                 signal = get_sentiment(news, conflict_mode=CONFLICT_MODE)
                 print(f"\n[MANUAL TEST] {news}", flush=True)
                 print(f"[SENTIMENT] {signal.value} (fallback)", flush=True)
                 if signal != Signal.NEUTRAL and bot:
                     bot.execute_trade(signal)
-                body = {"source": "keyword", "signal": signal.value, "impact": "HIGH", "strength": 1}
+                body = {"source": "keyword", "signal": signal.value,
+                        "impact": "HIGH", "strength": 1}
 
             self.send_response(200)
             self.send_header('Content-type', 'application/json')
@@ -728,6 +837,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             self.end_headers()
+
 
 def run_health():
     port = int(os.environ.get("PORT", 8080))
