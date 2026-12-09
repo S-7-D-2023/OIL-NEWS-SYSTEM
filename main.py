@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 
 from sentiment import get_sentiment, Signal
 from twitter_monitor import TwitterMonitor
-from groq_brain import classify_headline
+from groq_brain import classify_headline, preflight_relevance
 
 sys.stdout.reconfigure(line_buffering=True)
 load_dotenv()
@@ -30,6 +30,7 @@ load_dotenv()
 print(f"[DEBUG] TWITTER_TARGET_USER: {os.getenv('TWITTER_TARGET_USER')}", flush=True)
 print(f"[DEBUG] TWITTER_CT0 exists: {bool(os.getenv('TWITTER_CT0'))}", flush=True)
 print(f"[DEBUG] GROQ_API_KEY exists: {bool(os.getenv('GROQ_API_KEY'))}", flush=True)
+print(f"[DEBUG] GROQ_PREFLIGHT_KEY exists: {bool(os.getenv('GROQ_PREFLIGHT_KEY'))}", flush=True)
 
 # ==================== CONFIG ====================
 SYMBOL = os.getenv("SYMBOL", "BZUSDT")
@@ -55,6 +56,26 @@ logging.basicConfig(
     stream=sys.stdout,
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
+)
+
+# ==================== KEYWORD WHITELIST (fallback for pre-filter only) ====================
+# Only used if GROQ_PREFLIGHT_KEY is missing or the pre-filter account is 429'd.
+# It is a whitelist — it only lets MORE through, never turns noise into a trade.
+_OIL_TERMS = (
+    "oil", "crude", "brent", "wti", "petroleum", "barrel", "bpd", "kb/d",
+    "opec", "opec+", "saudi", "iran", "iraq", "kuwait", "uae", "emirates",
+    "russia", "venezuela", "libya", "nigeria", "angola", "guyana", "norway",
+    "azerbaijan", "kazakhstan", "qatar", "qatarenergy", "aramco",
+    "houthi", "hormuz", "red sea", "suez", "bab el", "tanker", "pipeline",
+    "refinery", "drilling", "oil rig", "loading facility", "supertanker",
+    "vlcc", "chokepoint", "shipping lane", "safe passage",
+    "sanctions", "embargo", "blockade", "conflict", "war", "attack",
+    "strike", "drone", "missile", "coup", "invasion", "military",
+    "eia", "api inventory", "inventory", "inventories", "spr",
+    "strategic petroleum", "gasoline", "diesel", "distillate", "jet fuel",
+    "heating oil", "refined product", "petroleum product",
+    "energy supply", "energy price", "energy sector", "oil ministry",
+    "oil minister", "petroleum ministry",
 )
 
 
@@ -196,10 +217,12 @@ class OilBot:
         self.twitter_ct0 = os.getenv("TWITTER_CT0")
         self.twitter_interval = int(os.getenv("TWITTER_POLL_INTERVAL", "20"))
 
-        # Regime cache
+        # Regime cache — background worker only
         self._regime_cache = None
         self._regime_cache_time = 0
-        self._regime_cache_ttl = 900  # 15 minutes
+        self._regime_cache_ttl = 900
+        self._regime_lock = threading.Lock()
+        self._regime_worker_started = False
 
     # ---------- WEBSOCKET ----------
     def start_ws_price_stream(self):
@@ -305,6 +328,12 @@ class OilBot:
                     print(f"[WARN] Margin type skipped: {e}", flush=True)
 
             print(f"[INIT] REST init complete. Symbol: {self.active_symbol}", flush=True)
+
+            if not self._regime_worker_started:
+                self._regime_worker_started = True
+                threading.Thread(target=self._regime_worker, daemon=True).start()
+                print("[REGIME] Background worker started (15-minute cycle).", flush=True)
+
         except Exception as e:
             print(f"[ERROR] REST init failed: {e}", flush=True)
 
@@ -474,7 +503,7 @@ class OilBot:
             print(f"[CLEANUP] Cancel-all error: {e}", flush=True)
             return False
 
-    # ---------- REGIME ----------
+    # ---------- REGIME: indicators ----------
     def _ema(self, values, period):
         if len(values) < period:
             return None
@@ -522,11 +551,8 @@ class OilBot:
         rs = avg_gain / avg_loss
         return 100 - (100 / (1 + rs))
 
-    def get_regime_context(self):
-        now = time.time()
-        if self._regime_cache and (now - self._regime_cache_time) < self._regime_cache_ttl:
-            return self._regime_cache
-
+    # ---------- REGIME: computation (background worker only) ----------
+    def _compute_regime(self):
         try:
             klines = self.client.futures_klines(
                 symbol=self.active_symbol, interval="1d", limit=250
@@ -542,27 +568,60 @@ class OilBot:
             price = closes[-1]
 
             if ema50 is None or ema200 is None:
-                regime = "RANGE (insufficient history)"
-            elif price > ema200 and ema50 > ema200:
-                strength = "STRONG" if (adx or 0) >= 25 else "MODERATE"
-                regime = f"BULL ({strength}, EMA50>EMA200, price>EMA200, ADX={adx:.0f})"
-            elif price < ema200 and ema50 < ema200:
-                strength = "STRONG" if (adx or 0) >= 25 else "MODERATE"
-                regime = f"BEAR ({strength}, EMA50<EMA200, price<EMA200, ADX={adx:.0f})"
+                return "RANGE (insufficient history)"
+
+            distance_pct = (price - ema200) / ema200 * 100
+            ema50_txt = "EMA50>EMA200" if ema50 > ema200 else "EMA50<EMA200"
+            adx_txt = f"{adx:.0f}" if adx is not None else "N/A"
+            rsi_txt = f"{rsi:.0f}" if rsi is not None else "N/A"
+
+            if distance_pct > 2 and ema50 > ema200:
+                label = "BULL (STRONG"
+            elif distance_pct > 0.5:
+                label = "BULL (MODERATE"
+            elif distance_pct < -2 and ema50 < ema200:
+                label = "BEAR (STRONG"
+            elif distance_pct < -0.5:
+                label = "BEAR (MODERATE"
             else:
-                regime = f"RANGE (mixed, price={price:.2f}, EMA50={ema50:.2f}, EMA200={ema200:.2f})"
+                label = "RANGE"
 
-            if rsi is not None:
-                regime += f" RSI={rsi:.0f}"
-
-            self._regime_cache = regime
-            self._regime_cache_time = now
-            print(f"[REGIME] {regime}", flush=True)
-            return regime
+            return (f"{label}, price {distance_pct:+.1f}% vs EMA200, "
+                    f"{ema50_txt}, ADX={adx_txt}) RSI={rsi_txt}")
 
         except Exception as e:
-            print(f"[REGIME] Failed to compute: {e}", flush=True)
-            return "RANGE (data unavailable)"
+            return f"UNKNOWN (compute failed: {str(e)[:80]})"
+
+    def _regime_worker(self):
+        time.sleep(30)
+        while True:
+            try:
+                new_regime = self._compute_regime()
+                with self._regime_lock:
+                    self._regime_cache = new_regime
+                    self._regime_cache_time = time.time()
+                print(f"[REGIME] {new_regime}", flush=True)
+                if "banned" in new_regime.lower() or "-1003" in new_regime:
+                    print("[REGIME] Ban detected — worker sleeping 30m.", flush=True)
+                    time.sleep(1800)
+                    continue
+            except Exception as e:
+                print(f"[REGIME] Worker exception: {e}", flush=True)
+            time.sleep(self._regime_cache_ttl)
+
+    def get_regime_context(self):
+        with self._regime_lock:
+            if self._regime_cache:
+                return self._regime_cache
+        return "UNKNOWN (regime not yet computed)"
+
+    # ---------- KEYWORD WHITELIST (fallback for pre-filter only) ----------
+    def _is_oil_relevant(self, headline):
+        text = headline.lower()
+        for term in _OIL_TERMS:
+            if term in text:
+                return True
+        return False
 
     # ---------- TWITTER ----------
     def init_twitter_monitor(self):
@@ -580,6 +639,24 @@ class OilBot:
             text = tweet.get('text', '')
             print(f"\n[TWITTER] NEW TWEET: {text[:120]}...", flush=True)
 
+            # ===== STAGE 1: Groq pre-filter on dedicated account (Account 2) =====
+            relevant = preflight_relevance(text)
+
+            if relevant is None:
+                # Pre-filter unavailable — fall back to keyword whitelist.
+                # This is safe because a whitelist only lets MORE through,
+                # never turns a non-oil headline into an oil trade.
+                if not self._is_oil_relevant(text):
+                    print("[FILTER] Keyword whitelist: non-oil — skipped.", flush=True)
+                    return
+                print("[FILTER] Keyword whitelist: oil-relevant — forwarding to main brain.", flush=True)
+            elif relevant is False:
+                print("[FILTER] Groq pre-filter: NOT oil-relevant — skipped.", flush=True)
+                return
+            else:
+                print("[FILTER] Groq pre-filter: oil-relevant — forwarding to main brain.", flush=True)
+
+            # ===== STAGE 2: Main brain (Account 1) =====
             regime = self.get_regime_context()
             result = classify_headline(text, regime_context=regime)
 
@@ -602,13 +679,8 @@ class OilBot:
                 self.execute_trade(signal)
                 return
 
-            print("[GROQ] unavailable — falling back to keyword engine (impact gate skipped).", flush=True)
-            signal = get_sentiment(text, conflict_mode=CONFLICT_MODE)
-            print(f"[SENTIMENT] {signal.value} (fallback)", flush=True)
-            if signal == Signal.NEUTRAL:
-                print("[SKIP] Neutral — no trade.", flush=True)
-                return
-            self.execute_trade(signal)
+            # Main brain unavailable — skip. Fallback engine stays off.
+            print("[GROQ] Main brain unavailable — trade skipped (fallback disabled).", flush=True)
 
         if self.twitter_monitor.start(on_new_tweet):
             print(f"[TWITTER] Monitoring @{self.twitter_target} every {self.twitter_interval}s", flush=True)
@@ -622,17 +694,14 @@ class OilBot:
             print("[COOLDOWN]", flush=True)
             return
 
-        # SAFETY GATE 1: POSITION SYNC
         if not self.sync_position_from_exchange():
             print("[SKIP] Position could not be verified — no cancel, no trade.", flush=True)
             return
 
-        # SAFETY GATE 2: OPEN POSITION
         if self.account.position != 0:
             print(f"[SKIP] Position already open ({self.account.position}). Ignoring {signal.value}.", flush=True)
             return
 
-        # POSITION == 0 CONFIRMED. CLEANUP.
         self.cancel_all_algo_orders()
 
         balance = self.fetch_real_balance()
@@ -785,6 +854,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             try:
                 payload = json.loads(data)
                 news = payload.get('news', '')
+                skip_prefilter = payload.get('skip_prefilter', False)
             except:
                 self.send_response(400)
                 self.end_headers()
@@ -797,6 +867,42 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b'Missing "news"')
                 return
 
+            print(f"\n[MANUAL TEST] {news}", flush=True)
+
+            # Stage 1: pre-filter (unless skipped)
+            preflight_decision = None
+            if skip_prefilter:
+                print("[PREFLIGHT] Skipped by request — going straight to main brain.", flush=True)
+            else:
+                preflight_decision = preflight_relevance(news)
+                if preflight_decision is None:
+                    if not (bot and bot._is_oil_relevant(news)):
+                        print("[FILTER] Keyword whitelist: non-oil — skipped.", flush=True)
+                        body = {"source": "keyword", "stage": "prefilter",
+                                "signal": "NEUTRAL", "impact": "LOW",
+                                "strength": 1, "confidence": 0.0,
+                                "note": "not oil-relevant (keyword)"}
+                        self.send_response(200)
+                        self.send_header('Content-type', 'application/json')
+                        self.end_headers()
+                        self.wfile.write(json.dumps(body).encode())
+                        return
+                    print("[FILTER] Keyword whitelist: oil-relevant — forwarding.", flush=True)
+                elif preflight_decision is False:
+                    print("[FILTER] Groq pre-filter: NOT oil-relevant — skipped.", flush=True)
+                    body = {"source": "groq", "stage": "prefilter",
+                            "signal": "NEUTRAL", "impact": "LOW",
+                            "strength": 1, "confidence": 0.0,
+                            "note": "not oil-relevant (prefilter)"}
+                    self.send_response(200)
+                    self.send_header('Content-type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(json.dumps(body).encode())
+                    return
+                else:
+                    print("[FILTER] Groq pre-filter: oil-relevant — forwarding.", flush=True)
+
+            # Stage 2: main brain
             regime = bot.get_regime_context() if bot else ""
             result = classify_headline(news, regime_context=regime)
 
@@ -807,28 +913,23 @@ class RequestHandler(BaseHTTPRequestHandler):
                 conf = result['confidence']
 
                 if sig_str == 'NEUTRAL':
-                    print(f"\n[MANUAL TEST] {news}", flush=True)
                     print(f"[GROQ] NEUTRAL | impact={impact} | conf={conf:.2f} — no trade.", flush=True)
                 elif impact != 'HIGH':
-                    print(f"\n[MANUAL TEST] {news}", flush=True)
                     print(f"[SKIP] {sig_str} but impact=LOW (conf={conf:.2f}) — not powerful enough.", flush=True)
                 else:
                     signal = Signal.BULL if sig_str == 'BULL' else Signal.BEAR
-                    print(f"\n[MANUAL TEST] {news}", flush=True)
                     print(f"[GROQ] {sig_str} impact=HIGH strength={strength} conf={conf:.2f} → TP 1% | SL 1%", flush=True)
                     if bot:
                         bot.execute_trade(signal)
 
-                body = {"source": "groq", "signal": sig_str, "impact": impact,
+                body = {"source": "groq", "stage": "main",
+                        "signal": sig_str, "impact": impact,
                         "strength": strength, "confidence": conf}
             else:
-                signal = get_sentiment(news, conflict_mode=CONFLICT_MODE)
-                print(f"\n[MANUAL TEST] {news}", flush=True)
-                print(f"[SENTIMENT] {signal.value} (fallback)", flush=True)
-                if signal != Signal.NEUTRAL and bot:
-                    bot.execute_trade(signal)
-                body = {"source": "keyword", "signal": signal.value,
-                        "impact": "HIGH", "strength": 1}
+                print("[GROQ] Main brain unavailable — trade skipped (fallback disabled).", flush=True)
+                body = {"source": "skipped", "stage": "main",
+                        "signal": "NEUTRAL", "impact": "LOW",
+                        "strength": 1, "confidence": 0.0}
 
             self.send_response(200)
             self.send_header('Content-type', 'application/json')
