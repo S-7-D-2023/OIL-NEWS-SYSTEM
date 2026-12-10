@@ -11,6 +11,7 @@ import asyncio
 import threading
 import hmac
 import hashlib
+import urllib.request
 from datetime import datetime
 
 import requests
@@ -59,8 +60,6 @@ logging.basicConfig(
 )
 
 # ==================== KEYWORD WHITELIST (fallback for pre-filter only) ====================
-# Only used if GROQ_PREFLIGHT_KEY is missing or the pre-filter account is 429'd.
-# It is a whitelist — it only lets MORE through, never turns noise into a trade.
 _OIL_TERMS = (
     "oil", "crude", "brent", "wti", "petroleum", "barrel", "bpd", "kb/d",
     "opec", "opec+", "saudi", "iran", "iraq", "kuwait", "uae", "emirates",
@@ -217,10 +216,11 @@ class OilBot:
         self.twitter_ct0 = os.getenv("TWITTER_CT0")
         self.twitter_interval = int(os.getenv("TWITTER_POLL_INTERVAL", "20"))
 
-        # Regime cache — background worker only
+        # Regime cache — Yahoo Finance only. Never Binance.
         self._regime_cache = None
         self._regime_cache_time = 0
-        self._regime_cache_ttl = 900
+        self._regime_cache_ttl = 14400       # 4-hour validity — regime changes slowly
+        self._regime_worker_interval = 1800  # recompute every 30 minutes
         self._regime_lock = threading.Lock()
         self._regime_worker_started = False
 
@@ -332,7 +332,7 @@ class OilBot:
             if not self._regime_worker_started:
                 self._regime_worker_started = True
                 threading.Thread(target=self._regime_worker, daemon=True).start()
-                print("[REGIME] Background worker started (15-minute cycle).", flush=True)
+                print("[REGIME] Yahoo Finance worker started (30-minute check, 4-hour cache).", flush=True)
 
         except Exception as e:
             print(f"[ERROR] REST init failed: {e}", flush=True)
@@ -551,24 +551,73 @@ class OilBot:
         rs = avg_gain / avg_loss
         return 100 - (100 / (1 + rs))
 
-    # ---------- REGIME: computation (background worker only) ----------
+    # ---------- REGIME: Yahoo Finance only. Binance is never touched here. ----------
+    def _fetch_daily_klines_yahoo(self):
+        """
+        Fetches Brent (BZ=F) daily OHLCV from Yahoo Finance.
+        No API key. No Binance. No shared-IP ban.
+        Returns list of [ts_ms, open, high, low, close, volume] or None.
+        Tries query1 then query2 as mirror.
+        """
+        for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            try:
+                url = f"https://{host}/v8/finance/chart/BZ=F?interval=1d&range=2y"
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                  "Chrome/120.0.0.0 Safari/537.36"
+                })
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    raw = resp.read().decode()
+
+                data = json.loads(raw)
+                result = data["chart"]["result"][0]
+                timestamps = result["timestamp"]
+                quote = result["indicators"]["quote"][0]
+                opens = quote["open"]
+                highs = quote["high"]
+                lows = quote["low"]
+                closes = quote["close"]
+                volumes = quote["volume"]
+
+                klines = []
+                for i, ts in enumerate(timestamps):
+                    o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+                    if o is None or h is None or l is None or c is None:
+                        continue
+                    v = volumes[i] if i < len(volumes) and volumes[i] is not None else 0
+                    klines.append([ts * 1000, str(o), str(h), str(l), str(c), str(v)])
+
+                if len(klines) >= 200:
+                    print(f"[REGIME] Yahoo ({host}): {len(klines)} daily bars for Brent.", flush=True)
+                    return klines[-250:]
+                else:
+                    print(f"[REGIME] Yahoo ({host}): only {len(klines)} bars — trying mirror.", flush=True)
+
+            except Exception as e:
+                print(f"[REGIME] Yahoo ({host}) failed: {str(e)[:100]}", flush=True)
+                continue
+
+        return None
+
     def _compute_regime(self):
         try:
-            klines = self.client.futures_klines(
-                symbol=self.active_symbol, interval="1d", limit=250
-            )
-            closes = [float(k[4]) for k in klines]
-            highs = [float(k[2]) for k in klines]
-            lows = [float(k[3]) for k in klines]
+            klines = self._fetch_daily_klines_yahoo()
+            if klines is None:
+                return "UNKNOWN (Yahoo Finance unreachable)"
 
-            ema50 = self._ema(closes, 50)
+            closes = [float(k[4]) for k in klines]
+            highs  = [float(k[2]) for k in klines]
+            lows   = [float(k[3]) for k in klines]
+
+            ema50  = self._ema(closes, 50)
             ema200 = self._ema(closes, 200)
-            adx = self._adx(highs, lows, closes)
-            rsi = self._rsi(closes)
-            price = closes[-1]
+            adx    = self._adx(highs, lows, closes)
+            rsi    = self._rsi(closes)
+            price  = closes[-1]
 
             if ema50 is None or ema200 is None:
-                return "RANGE (insufficient history)"
+                return "RANGE (insufficient history from Yahoo)"
 
             distance_pct = (price - ema200) / ema200 * 100
             ema50_txt = "EMA50>EMA200" if ema50 > ema200 else "EMA50<EMA200"
@@ -593,27 +642,41 @@ class OilBot:
             return f"UNKNOWN (compute failed: {str(e)[:80]})"
 
     def _regime_worker(self):
-        time.sleep(30)
+        time.sleep(15)  # small initial delay, then loop forever
         while True:
             try:
                 new_regime = self._compute_regime()
-                with self._regime_lock:
-                    self._regime_cache = new_regime
-                    self._regime_cache_time = time.time()
-                print(f"[REGIME] {new_regime}", flush=True)
-                if "banned" in new_regime.lower() or "-1003" in new_regime:
-                    print("[REGIME] Ban detected — worker sleeping 30m.", flush=True)
-                    time.sleep(1800)
-                    continue
+
+                if "UNKNOWN" in new_regime:
+                    # Do NOT overwrite a valid cached regime with UNKNOWN.
+                    with self._regime_lock:
+                        has_cache = self._regime_cache is not None and "UNKNOWN" not in self._regime_cache
+                    if has_cache:
+                        print(f"[REGIME] {new_regime} — keeping last known good.", flush=True)
+                    else:
+                        print(f"[REGIME] {new_regime} — no cache yet.", flush=True)
+                        with self._regime_lock:
+                            self._regime_cache = new_regime
+                            self._regime_cache_time = time.time()
+                else:
+                    with self._regime_lock:
+                        self._regime_cache = new_regime
+                        self._regime_cache_time = time.time()
+                    print(f"[REGIME] {new_regime}", flush=True)
+
             except Exception as e:
                 print(f"[REGIME] Worker exception: {e}", flush=True)
-            time.sleep(self._regime_cache_ttl)
+
+            time.sleep(self._regime_worker_interval)
 
     def get_regime_context(self):
         with self._regime_lock:
-            if self._regime_cache:
-                return self._regime_cache
-        return "UNKNOWN (regime not yet computed)"
+            if not self._regime_cache:
+                return "UNKNOWN (regime not yet computed)"
+            age = time.time() - self._regime_cache_time
+            if age > self._regime_cache_ttl:
+                return "UNKNOWN (regime stale)"
+            return self._regime_cache
 
     # ---------- KEYWORD WHITELIST (fallback for pre-filter only) ----------
     def _is_oil_relevant(self, headline):
@@ -643,9 +706,6 @@ class OilBot:
             relevant = preflight_relevance(text)
 
             if relevant is None:
-                # Pre-filter unavailable — fall back to keyword whitelist.
-                # This is safe because a whitelist only lets MORE through,
-                # never turns a non-oil headline into an oil trade.
                 if not self._is_oil_relevant(text):
                     print("[FILTER] Keyword whitelist: non-oil — skipped.", flush=True)
                     return
@@ -679,7 +739,6 @@ class OilBot:
                 self.execute_trade(signal)
                 return
 
-            # Main brain unavailable — skip. Fallback engine stays off.
             print("[GROQ] Main brain unavailable — trade skipped (fallback disabled).", flush=True)
 
         if self.twitter_monitor.start(on_new_tweet):
@@ -869,7 +928,6 @@ class RequestHandler(BaseHTTPRequestHandler):
 
             print(f"\n[MANUAL TEST] {news}", flush=True)
 
-            # Stage 1: pre-filter (unless skipped)
             preflight_decision = None
             if skip_prefilter:
                 print("[PREFLIGHT] Skipped by request — going straight to main brain.", flush=True)
@@ -902,7 +960,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                 else:
                     print("[FILTER] Groq pre-filter: oil-relevant — forwarding.", flush=True)
 
-            # Stage 2: main brain
             regime = bot.get_regime_context() if bot else ""
             result = classify_headline(news, regime_context=regime)
 
