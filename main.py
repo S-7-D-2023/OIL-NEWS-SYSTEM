@@ -59,23 +59,10 @@ logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 
-# ==================== KEYWORD WHITELIST (fallback for pre-filter only) ====================
-_OIL_TERMS = (
-    "oil", "crude", "brent", "wti", "petroleum", "barrel", "bpd", "kb/d",
-    "opec", "opec+", "saudi", "iran", "iraq", "kuwait", "uae", "emirates",
-    "russia", "venezuela", "libya", "nigeria", "angola", "guyana", "norway",
-    "azerbaijan", "kazakhstan", "qatar", "qatarenergy", "aramco",
-    "houthi", "hormuz", "red sea", "suez", "bab el", "tanker", "pipeline",
-    "refinery", "drilling", "oil rig", "loading facility", "supertanker",
-    "vlcc", "chokepoint", "shipping lane", "safe passage",
-    "sanctions", "embargo", "blockade", "conflict", "war", "attack",
-    "strike", "drone", "missile", "coup", "invasion", "military",
-    "eia", "api inventory", "inventory", "inventories", "spr",
-    "strategic petroleum", "gasoline", "diesel", "distillate", "jet fuel",
-    "heating oil", "refined product", "petroleum product",
-    "energy supply", "energy price", "energy sector", "oil ministry",
-    "oil minister", "petroleum ministry",
-)
+# ==================== KEYWORD WHITELIST (REMOVED FALLBACK — kept only for reference) ====================
+# _is_oil_relevant() and _OIL_TERMS are DELETED.
+# If the Groq pre-filter is unavailable, the bot skips the tweet entirely.
+# No trade is ever placed on a keyword match. Ever.
 
 
 def parse_ban_until_ms(exc):
@@ -486,11 +473,11 @@ class OilBot:
             print(f"[WARN] Position sync FAILED — refusing to cancel orders or trade: {e}", flush=True)
             return False
 
-    # ---------- CANCEL ALL ALGO ORDERS ----------
+    # ---------- CANCEL ALL ALGO ORDERS (FIXED: &timestamp, NOT ×tamp) ----------
     def cancel_all_algo_orders(self):
         try:
             timestamp = int(time.time() * 1000)
-            qs = f"symbol={self.active_symbol}×tamp={timestamp}"
+            qs = f"symbol={self.active_symbol}&timestamp={timestamp}"
             sig = hmac.new(BINANCE_SECRET.encode(), qs.encode(), hashlib.sha256).hexdigest()
             url = f"https://fapi.binance.com/fapi/v1/algoOpenOrders?{qs}&signature={sig}"
             r = requests.delete(url, headers={"X-MBX-APIKEY": BINANCE_API_KEY}, timeout=10)
@@ -501,6 +488,69 @@ class OilBot:
             return False
         except Exception as e:
             print(f"[CLEANUP] Cancel-all error: {e}", flush=True)
+            return False
+
+    # ---------- 5-MINUTE PRICE CONFIRMATION (Yahoo Finance, NOT Binance) ----------
+    def _confirm_price_momentum(self, signal):
+        """
+        Checks the last 5 minutes of Brent (BZ=F) price action via Yahoo Finance.
+        If the tape contradicts the signal, returns False (trade skipped).
+        If data is unavailable, returns False (conservative — no trade without confirmation).
+        """
+        try:
+            url = "https://query2.finance.yahoo.com/v8/finance/chart/BZ=F?interval=5m&range=1d"
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/120.0.0.0 Safari/537.36"
+            })
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode()
+
+            data = json.loads(raw)
+            result = data["chart"]["result"][0]
+            timestamps = result["timestamp"]
+            closes = result["indicators"]["quote"][0]["close"]
+
+            # Build list of (ts, close) for valid points
+            points = []
+            for i, ts in enumerate(timestamps):
+                c = closes[i]
+                if c is None:
+                    continue
+                points.append((ts, float(c)))
+
+            if len(points) < 2:
+                print("[CONFIRM] Insufficient 5m data — skipping trade.", flush=True)
+                return False
+
+            last_ts, last_close = points[-1]
+
+            # Find the point approximately 300 seconds (5 minutes) earlier
+            five_min_ago_close = None
+            for ts, c in points:
+                if last_ts - ts >= 240:  # at least 4 minutes earlier
+                    five_min_ago_close = c
+                    break
+
+            if five_min_ago_close is None:
+                print("[CONFIRM] No 5-minute reference point — skipping trade.", flush=True)
+                return False
+
+            roc = (last_close - five_min_ago_close) / five_min_ago_close
+
+            if signal == Signal.BEAR and roc > 0:
+                print(f"[CONFIRM] BEAR signal but price rising +{roc*100:.2f}% in last 5m — SKIPPED.", flush=True)
+                return False
+            if signal == Signal.BULL and roc < 0:
+                print(f"[CONFIRM] BULL signal but price falling {roc*100:.2f}% in last 5m — SKIPPED.", flush=True)
+                return False
+
+            print(f"[CONFIRM] Momentum agrees ({roc*100:+.2f}% in last 5m) — trade allowed.", flush=True)
+            return True
+
+        except Exception as e:
+            print(f"[CONFIRM] Yahoo 5m data failed: {str(e)[:100]} — skipping trade.", flush=True)
             return False
 
     # ---------- REGIME: indicators ----------
@@ -553,12 +603,6 @@ class OilBot:
 
     # ---------- REGIME: Yahoo Finance only. Binance is never touched here. ----------
     def _fetch_daily_klines_yahoo(self):
-        """
-        Fetches Brent (BZ=F) daily OHLCV from Yahoo Finance.
-        No API key. No Binance. No shared-IP ban.
-        Returns list of [ts_ms, open, high, low, close, volume] or None.
-        Tries query1 then query2 as mirror.
-        """
         for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
             try:
                 url = f"https://{host}/v8/finance/chart/BZ=F?interval=1d&range=2y"
@@ -642,13 +686,12 @@ class OilBot:
             return f"UNKNOWN (compute failed: {str(e)[:80]})"
 
     def _regime_worker(self):
-        time.sleep(15)  # small initial delay, then loop forever
+        time.sleep(15)
         while True:
             try:
                 new_regime = self._compute_regime()
 
                 if "UNKNOWN" in new_regime:
-                    # Do NOT overwrite a valid cached regime with UNKNOWN.
                     with self._regime_lock:
                         has_cache = self._regime_cache is not None and "UNKNOWN" not in self._regime_cache
                     if has_cache:
@@ -678,15 +721,7 @@ class OilBot:
                 return "UNKNOWN (regime stale)"
             return self._regime_cache
 
-    # ---------- KEYWORD WHITELIST (fallback for pre-filter only) ----------
-    def _is_oil_relevant(self, headline):
-        text = headline.lower()
-        for term in _OIL_TERMS:
-            if term in text:
-                return True
-        return False
-
-    # ---------- TWITTER ----------
+    # ---------- TWITTER (NO KEYWORD FALLBACK — pre-filter down = skip) ----------
     def init_twitter_monitor(self):
         if not self.twitter_target or not self.twitter_auth or not self.twitter_ct0:
             print("[TWITTER] Credentials missing. Monitor disabled.", flush=True)
@@ -702,21 +737,21 @@ class OilBot:
             text = tweet.get('text', '')
             print(f"\n[TWITTER] NEW TWEET: {text[:120]}...", flush=True)
 
-            # ===== STAGE 1: Groq pre-filter on dedicated account (Account 2) =====
+            # ===== STAGE 1: Groq pre-filter =====
             relevant = preflight_relevance(text)
 
             if relevant is None:
-                if not self._is_oil_relevant(text):
-                    print("[FILTER] Keyword whitelist: non-oil — skipped.", flush=True)
-                    return
-                print("[FILTER] Keyword whitelist: oil-relevant — forwarding to main brain.", flush=True)
+                # Pre-filter unavailable. DO NOT fall back to keyword whitelist.
+                # Skip entirely. No trade without a confirmed pre-filter.
+                print("[FILTER] Groq pre-filter unavailable — skipping tweet entirely.", flush=True)
+                return
             elif relevant is False:
                 print("[FILTER] Groq pre-filter: NOT oil-relevant — skipped.", flush=True)
                 return
             else:
                 print("[FILTER] Groq pre-filter: oil-relevant — forwarding to main brain.", flush=True)
 
-            # ===== STAGE 2: Main brain (Account 1) =====
+            # ===== STAGE 2: Main brain =====
             regime = self.get_regime_context()
             result = classify_headline(text, regime_context=regime)
 
@@ -739,14 +774,14 @@ class OilBot:
                 self.execute_trade(signal)
                 return
 
-            print("[GROQ] Main brain unavailable — trade skipped (fallback disabled).", flush=True)
+            print("[GROQ] Main brain unavailable — trade skipped.", flush=True)
 
         if self.twitter_monitor.start(on_new_tweet):
             print(f"[TWITTER] Monitoring @{self.twitter_target} every {self.twitter_interval}s", flush=True)
         else:
             print("[TWITTER] Failed to start.", flush=True)
 
-    # ---------- TRADE ----------
+    # ---------- TRADE (FIXED: cleanup must succeed; 5m confirmation required) ----------
     def execute_trade(self, signal):
         now = time.time()
         if now - self.last_trade_time < COOLDOWN_SECONDS:
@@ -761,7 +796,16 @@ class OilBot:
             print(f"[SKIP] Position already open ({self.account.position}). Ignoring {signal.value}.", flush=True)
             return
 
-        self.cancel_all_algo_orders()
+        # CLEANUP MUST SUCCEED. If it fails, no trade.
+        cleanup_ok = self.cancel_all_algo_orders()
+        if not cleanup_ok:
+            print("[SKIP] Cleanup of leftover algo orders FAILED — refusing to trade.", flush=True)
+            return
+
+        # 5-MINUTE PRICE CONFIRMATION (Yahoo Finance)
+        if not self._confirm_price_momentum(signal):
+            print("[SKIP] 5-minute price confirmation FAILED — refusing to trade against the tape.", flush=True)
+            return
 
         balance = self.fetch_real_balance()
         if balance is None:
@@ -913,7 +957,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             try:
                 payload = json.loads(data)
                 news = payload.get('news', '')
-                skip_prefilter = payload.get('skip_prefilter', False)
             except:
                 self.send_response(400)
                 self.end_headers()
@@ -927,38 +970,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
 
             print(f"\n[MANUAL TEST] {news}", flush=True)
-
-            preflight_decision = None
-            if skip_prefilter:
-                print("[PREFLIGHT] Skipped by request — going straight to main brain.", flush=True)
-            else:
-                preflight_decision = preflight_relevance(news)
-                if preflight_decision is None:
-                    if not (bot and bot._is_oil_relevant(news)):
-                        print("[FILTER] Keyword whitelist: non-oil — skipped.", flush=True)
-                        body = {"source": "keyword", "stage": "prefilter",
-                                "signal": "NEUTRAL", "impact": "LOW",
-                                "strength": 1, "confidence": 0.0,
-                                "note": "not oil-relevant (keyword)"}
-                        self.send_response(200)
-                        self.send_header('Content-type', 'application/json')
-                        self.end_headers()
-                        self.wfile.write(json.dumps(body).encode())
-                        return
-                    print("[FILTER] Keyword whitelist: oil-relevant — forwarding.", flush=True)
-                elif preflight_decision is False:
-                    print("[FILTER] Groq pre-filter: NOT oil-relevant — skipped.", flush=True)
-                    body = {"source": "groq", "stage": "prefilter",
-                            "signal": "NEUTRAL", "impact": "LOW",
-                            "strength": 1, "confidence": 0.0,
-                            "note": "not oil-relevant (prefilter)"}
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps(body).encode())
-                    return
-                else:
-                    print("[FILTER] Groq pre-filter: oil-relevant — forwarding.", flush=True)
 
             regime = bot.get_regime_context() if bot else ""
             result = classify_headline(news, regime_context=regime)
@@ -983,7 +994,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         "signal": sig_str, "impact": impact,
                         "strength": strength, "confidence": conf}
             else:
-                print("[GROQ] Main brain unavailable — trade skipped (fallback disabled).", flush=True)
+                print("[GROQ] Main brain unavailable — trade skipped.", flush=True)
                 body = {"source": "skipped", "stage": "main",
                         "signal": "NEUTRAL", "impact": "LOW",
                         "strength": 1, "confidence": 0.0}
